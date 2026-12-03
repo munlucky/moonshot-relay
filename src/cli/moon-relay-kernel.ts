@@ -6,6 +6,7 @@ import { readFile } from 'node:fs/promises';
 import { resolveKernelNode } from '../kernel/runtime-resolver.js';
 import { resolveRuntimeRoot, resolveRuntimeAsset, isDirectEntrypoint } from '../shared/runtime-assets.js';
 import { runKernelCliApplication } from '../application/kernel-cli/main.js';
+import type { CodexAppServerTransportOptions } from '../host/kernel/codex-app-server-transport.js';
 
 interface KernelCliResult {
   exitCode: number;
@@ -19,6 +20,8 @@ interface KernelCliDependencies {
   stderr?: (value: string) => void;
   spawnSync?: typeof nodeSpawnSync;
   readJsonFile?: (file: string) => Promise<unknown>;
+  readTextFile?: (file: string) => Promise<string>;
+  planTransportOptions?: CodexAppServerTransportOptions;
   managedRuntimeHome?: string;
 }
 
@@ -35,6 +38,10 @@ const defaultReadJsonFile = async (file: string): Promise<unknown> => (
   JSON.parse(await readFile(file, 'utf8')) as unknown
 );
 
+const defaultReadTextFile = async (file: string): Promise<string> => (
+  readFile(file, 'utf8')
+);
+
 const errorMessage = (error: unknown): string => (
   error instanceof Error ? error.message : String(error)
 );
@@ -49,6 +56,7 @@ export async function main(
   const stderr = deps.stderr || ((value: string) => console.error(value));
   const spawnSync = deps.spawnSync || nodeSpawnSync;
   const readJsonFile = deps.readJsonFile || defaultReadJsonFile;
+  const readTextFile = deps.readTextFile || defaultReadTextFile;
   const managedRuntimeHome = deps.managedRuntimeHome
     || getArgValue(argv, '--managed-runtime-home')
     || installedPayloadRoot;
@@ -91,6 +99,8 @@ export async function main(
     env,
     managedRuntimeHome,
     readJsonFile,
+    readTextFile,
+    ...(deps.planTransportOptions ? { planTransportOptions: deps.planTransportOptions } : {}),
     emitOutput: stdout,
     emitError: stderr,
   });

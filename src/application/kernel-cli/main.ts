@@ -12,6 +12,7 @@ import { createOpaqueRunId } from '../../kernel/run/run-identity.js';
 import { projectKernelModelView } from '../../kernel/run/model-view.js';
 import { resolveStableWorkspaceIdentity } from '../../host/kernel/workspace/stable-workspace.js';
 import { resolveKernelWorktreeIdentity } from '../../host/kernel/workspace/worktree-resolution.js';
+import type { CodexAppServerTransportOptions } from '../../host/kernel/codex-app-server-transport.js';
 import { diagnoseKernelRecovery } from './recovery.js';
 
 
@@ -22,6 +23,8 @@ interface KernelCliApplicationOptions {
   env?: NodeJS.ProcessEnv;
   managedRuntimeHome?: string;
   readJsonFile?: ((file: string) => Promise<unknown>) | null;
+  readTextFile?: ((file: string) => Promise<string>) | null;
+  planTransportOptions?: CodexAppServerTransportOptions;
   emitOutput?: (value: string) => void;
   emitError?: (value: string) => void;
 }
@@ -94,7 +97,7 @@ if (args.includes('--help') || args.includes('-h') || command === 'help') {
   } = {
     usage: 'kernel <command> [options]',
     commands: {
-      next: 'kernel next [run-id] [--contract-json <file>] [--diagnose [--failure-json <file>] [--previous-recovery-json <file>] [--reconcile-derived-state]] [--project-root <path>] [--json] [--verbose]',
+      next: 'kernel next [run-id] [--contract-json <file>] [--plan <file> [--model <id>] [--effort <level>]] [--diagnose [--failure-json <file>] [--previous-recovery-json <file>] [--reconcile-derived-state]] [--project-root <path>] [--json] [--verbose]',
       report: 'kernel report [run-id] --report-json <file> [--project-root <path>] [--json] [--verbose]',
       approve: 'kernel approve [run-id] [--obligation <id>] [--reason <text>] [--approver <name>] [--approval-ref <host-ref>] [--all-judgments] [--json]',
       status: 'kernel status --run-id <id> [--json]',
@@ -174,7 +177,7 @@ const locatorDiscovery = discoverRunLocator({
 // an ambiguous or stale address-book entry must not block immediate execution:
 // the control plane will safely issue a fresh Run instead of making an uncertain binding.
 const hasContractInput = Boolean(
-  getArgValue('--contract-json') || getArgValue('--objective-json')
+  getArgValue('--contract-json') || getArgValue('--objective-json') || getArgValue('--plan')
 );
 const locatorDiscoveryFailureAllowed = !['doctor', 'version', '--version', 'context'].includes(command)
   && !(command === 'next' && args.includes('--diagnose'))
@@ -634,14 +637,60 @@ try {
   } else if (command === 'next') {
     // Model-visible runtime command 1 of 2. When the host supplies a task
     // contract, `next` bootstraps the run idempotently so the model never
-    // needs a separate `start` command (P0-1).
-    const cp = await openControlPlane();
+    // needs a separate `start` command (P0-1). When `--plan <file>` is supplied,
+    // this foreground CLI Host runs the plan end-to-end.
     const positionalRunId = args[1] && !args[1].startsWith('--') ? args[1] : null;
+    const planFile = getArgValue('--plan');
     const contractFile = getArgValue('--contract-json') || getArgValue('--objective-json');
     const explicitRunId = getArgValue('--run-id') || positionalRunId;
     const isLocatorUnresolved = ['ambiguous', 'stale'].includes(locatorDiscovery.status);
     const invocationIntent = getArgValue('--invocation-intent')
       || (isLocatorUnresolved ? 'new-task' : null);
+    if (planFile) {
+      if (contractFile) {
+        throw Object.assign(new Error('Cannot combine --plan with --contract-json or --objective-json'), {
+          code: 'plan_and_contract_conflict',
+        });
+      }
+      const resolvedPlanPath = resolvePath(planFile);
+      const planText = typeof options.readTextFile === 'function'
+        ? await options.readTextFile(resolvedPlanPath)
+        : await (await import('node:fs/promises')).readFile(resolvedPlanPath, 'utf8');
+      const cp = await openControlPlane();
+      try {
+        const { runKernelPlanSession } = await import('../../host/kernel/plan-runner.js');
+        const planResult = await runKernelPlanSession({
+          controlPlane: cp,
+          projectRoot,
+          runtimeHome: effectiveRuntimeHome || resolveKernelRuntimeHome({ env: kernelEnv }),
+          planText,
+          explicitRunId,
+          envRunId: kernelEnv.MOON_RELAY_KERNEL_RUN_ID || null,
+          invocationIntent,
+          locatorUnresolved: isLocatorUnresolved,
+          locatorCandidateRunIds: (locatorDiscovery.candidates || [])
+            .map((candidate) => candidate.runId)
+            .filter((id): id is string => typeof id === 'string' && id.length > 0),
+          model: getArgValue('--model'),
+          effort: getArgValue('--effort'),
+          ...(options.planTransportOptions ? { transportOptions: options.planTransportOptions } : {}),
+        });
+        emitOutput(
+          json
+            ? JSON.stringify(planResult)
+            : Object.entries(planResult)
+                .map(([k, v]) => `${k}: ${typeof v === 'object' ? JSON.stringify(v) : v}`)
+                .join('\n'),
+        );
+        if (planResult.status === 'blocked' || planResult.status === 'failed') {
+          exitCode = 1;
+        }
+      } finally {
+        await closeControlPlane(cp);
+      }
+      return { exitCode };
+    }
+    const cp = await openControlPlane();
     const taskContract: UnknownRecord | null = contractFile
       ? await readJsonObjectFile(contractFile, 'contract-json')
       : null;

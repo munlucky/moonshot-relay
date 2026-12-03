@@ -1,0 +1,321 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { mkdtemp, mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { main as kernelMain } from '../src/cli/moon-relay-kernel.js';
+import { parsePlanToTaskContract } from '../src/host/kernel/plan-intake.js';
+import { createKernelControlPlane } from '../src/host/kernel/control-plane-runtime.js';
+
+const FINITE_PLAN_APP_SERVER = String.raw`
+const fs = require('node:fs');
+const path = require('node:path');
+const readline = require('node:readline');
+
+const config = JSON.parse(process.argv[2]);
+const send = (message) => process.stdout.write(JSON.stringify(message) + '\n');
+let activeThreadId = null;
+
+readline.createInterface({ input: process.stdin }).on('line', (line) => {
+  const { id, method, params } = JSON.parse(line);
+  if (method === 'initialize') return send({ id, result: { userAgent: 'finite-plan-fixture' } });
+  if (method === 'thread/start') {
+    activeThreadId = 'plan-thread-' + process.pid;
+    fs.appendFileSync(config.logPath, JSON.stringify({
+      event: 'thread/start',
+      ephemeral: params.ephemeral,
+      sandbox: params.sandbox,
+      cwd: params.cwd,
+      threadId: activeThreadId,
+    }) + '\n');
+    return send({ id, result: { thread: { id: activeThreadId }, model: params.model, reasoningEffort: 'medium' } });
+  }
+  if (method === 'thread/resume') {
+    activeThreadId = params.threadId;
+    fs.appendFileSync(config.logPath, JSON.stringify({
+      event: 'thread/resume',
+      threadId: activeThreadId,
+      sandbox: params.sandbox,
+      cwd: params.cwd,
+    }) + '\n');
+    return send({ id, result: { thread: { id: activeThreadId }, model: params.model, reasoningEffort: 'medium' } });
+  }
+  if (method !== 'turn/start') return;
+
+  const turnId = 'plan-turn-' + Date.now();
+  const cwd = params.cwd;
+  fs.appendFileSync(config.logPath, JSON.stringify({
+    event: 'turn/start',
+    threadId: params.threadId,
+    turnId,
+    outputSchemaKeys: Object.keys(params.outputSchema?.properties || {}).sort(),
+    sandboxPolicy: params.sandboxPolicy,
+    promptPreview: String(params.input?.[0]?.text || '').slice(0, 200),
+  }) + '\n');
+
+  if (config.writeFile) {
+    const target = path.join(cwd, config.writeFile.path);
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.writeFileSync(target, config.writeFile.content, 'utf8');
+  }
+
+  send({ id, result: { turn: { id: turnId, status: 'inProgress' } } });
+  send({
+    method: 'item/completed',
+    params: {
+      threadId: params.threadId,
+      turnId,
+      item: {
+        type: 'agentMessage',
+        id: 'plan-final-msg',
+        phase: 'final_answer',
+        text: JSON.stringify(config.reply || {
+          status: 'ready',
+          summary: 'Implemented CLI config storage.',
+          blocker: null,
+        }),
+      },
+    },
+  });
+  send({
+    method: 'turn/completed',
+    params: {
+      threadId: params.threadId,
+      turn: { id: turnId, status: 'completed' },
+    },
+  });
+});
+`;
+
+const initGitRepo = async (projectRoot: string, files: Record<string, string>) => {
+  await mkdir(path.join(projectRoot, '.moon-relay'), { recursive: true });
+  await writeFile(path.join(projectRoot, '.moon-relay', 'track.yaml'), 'track: kernel\n');
+  await writeFile(path.join(projectRoot, '.moon-relay', 'project.identity.yaml'), 'projectId: plan-cli-fixture\n');
+  for (const [rel, content] of Object.entries(files)) {
+    const abs = path.join(projectRoot, rel);
+    await mkdir(path.dirname(abs), { recursive: true });
+    await writeFile(abs, content, 'utf8');
+  }
+  for (const args of [
+    ['init', '-b', 'main'],
+    ['config', 'user.name', 'Plan Fixture'],
+    ['config', 'user.email', 'plan-fixture@example.invalid'],
+    ['add', '--all'],
+    ['commit', '-m', 'initial', '--quiet'],
+  ]) {
+    const res = spawnSync('git', args, { cwd: projectRoot, encoding: 'utf8' });
+    assert.equal(res.status, 0, res.stderr || res.stdout);
+  }
+};
+
+const cleanEnv = (): NodeJS.ProcessEnv => {
+  const env = Object.fromEntries(
+    Object.entries(process.env).filter(([key]) => !/^MOON_RELAY_KERNEL_|^CODEX_THREAD_ID$/.test(key)),
+  );
+  env.MOON_RELAY_KERNEL_REEXEC = '1';
+  return env;
+};
+
+test('parsePlanToTaskContract preserves free-form prose and structured markdown verbatim without guessing paths', () => {
+  const prose = parsePlanToTaskContract(
+    '설정을 저장하는 CLI를 구현하고, 프로세스를 재시작해도 저장값이 유지되도록 한다. 기존 명령과 호환되어야 한다.',
+  );
+  assert.equal(prose.acceptance.length, 2);
+  assert.match(prose.acceptance[0]!, /설정을 저장하는 CLI/);
+  assert.match(prose.acceptance[1]!, /기존 명령과 호환/);
+  assert.equal(prose.taskContract.allowedPaths, undefined);
+  assert.equal(prose.taskContract.behaviorChanging, true);
+
+  const md = parsePlanToTaskContract([
+    '# CLI 설정 저장',
+    '',
+    '## 인수 조건',
+    '- CLI로 설정값을 저장할 수 있다.',
+    '- 프로세스 재시작 후에도 저장값이 유지된다.',
+    '',
+    '## 제약 사항',
+    '- 실제 검증은 폐쇄망에서 수행한다.',
+    '',
+    '## 제외 범위',
+    '- GUI 편집기 추가',
+  ].join('\n'));
+  assert.equal(md.objective, 'CLI 설정 저장');
+  assert.deepEqual(md.acceptance, [
+    'CLI로 설정값을 저장할 수 있다.',
+    '프로세스 재시작 후에도 저장값이 유지된다.',
+  ]);
+  assert.deepEqual(md.constraints, ['실제 검증은 폐쇄망에서 수행한다.']);
+  assert.deepEqual(md.nonGoals, ['GUI 편집기 추가']);
+});
+
+test('Stage 1: kernel next --plan starts first writable turn with 3-field schema, persists thread, and revises active run on plan update', async () => {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'kernel-plan-stage1-')));
+  const projectRoot = path.join(root, 'repo');
+  const runtimeHome = path.join(root, 'runtime');
+  const planPath = path.join(root, 'plan.md');
+  const serverPath = path.join(root, 'finite-plan-server.cjs');
+  const logPath = path.join(root, 'events.jsonl');
+  const env = cleanEnv();
+
+  try {
+    await mkdir(runtimeHome, { recursive: true });
+    await initGitRepo(projectRoot, {
+      'package.json': JSON.stringify({
+        name: 'cli-fixture',
+        scripts: { test: 'node test.cjs' },
+      }),
+      'cli.cjs': 'console.log("legacy-ok");\n',
+      'test.cjs': 'process.exit(0);\n',
+    });
+    await writeFile(serverPath, FINITE_PLAN_APP_SERVER, 'utf8');
+    await writeFile(
+      planPath,
+      '설정을 저장하는 CLI를 구현하고, 프로세스를 재시작해도 저장값이 유지되도록 한다. 기존 명령과 호환되어야 한다.\n',
+      'utf8',
+    );
+
+    const invokePlan = async (extraArgs: string[] = [], serverConfig: Record<string, unknown> = {}) => {
+      const stdout: string[] = [];
+      const stderr: string[] = [];
+      const res = await kernelMain(
+        [
+          'next',
+          '--plan', planPath,
+          '--project-root', projectRoot,
+          '--runtime-home', runtimeHome,
+          '--provider', 'codex',
+          '--session-id', 'codex:plan-host-s1',
+          '--model', 'fixture-model',
+          '--effort', 'medium',
+          '--json',
+          ...extraArgs,
+        ],
+        {
+          cwd: projectRoot,
+          env,
+          managedRuntimeHome: process.cwd(),
+          stdout: (value) => stdout.push(String(value)),
+          stderr: (value) => stderr.push(String(value)),
+          planTransportOptions: {
+            executable: process.execPath,
+            args: [serverPath, JSON.stringify({ logPath, ...serverConfig })],
+          },
+        },
+      );
+      return { exitCode: res.exitCode, body: JSON.parse((stdout.length > 0 ? stdout : stderr).join('\n')) };
+    };
+
+    const first = await invokePlan([], {
+      writeFile: { path: 'config.cjs', content: 'module.exports = { persisted: true };\n' },
+    });
+    assert.equal(first.exitCode, 0, JSON.stringify(first.body));
+    assert.equal(first.body.mode, 'plan-host');
+    assert.equal(first.body.status, 'turn-completed');
+    assert.ok(first.body.runId);
+    assert.ok(first.body.threadId);
+    assert.deepEqual(first.body.changedPaths, ['config.cjs']);
+    assert.equal(first.body.turns.length, 1);
+    assert.equal(first.body.turns[0].workerOutput.status, 'ready');
+    assert.equal(first.body.turns[0].appServerExited, true);
+
+    const events = (await readFile(logPath, 'utf8')).trim().split('\n').map((line) => JSON.parse(line));
+    const threadStart = events.find((e) => e.event === 'thread/start');
+    const turnStart = events.find((e) => e.event === 'turn/start');
+    assert.equal(threadStart.ephemeral, false);
+    assert.equal(threadStart.sandbox, 'workspace-write');
+    assert.deepEqual(turnStart.outputSchemaKeys, ['blocker', 'status', 'summary']);
+    assert.deepEqual(turnStart.sandboxPolicy.writableRoots, [projectRoot]);
+
+    // Updating the plan on the same active Run revises that Run rather than creating a second Run.
+    await writeFile(
+      planPath,
+      [
+        '설정을 저장하는 CLI를 구현하고, 프로세스를 재시작해도 저장값이 유지되도록 한다. 기존 명령과 호환되어야 한다.',
+        '',
+        '## 제약 사항',
+        '- 실제 검증은 폐쇄망에서 수행한다.',
+      ].join('\n'),
+      'utf8',
+    );
+    const revised = await invokePlan();
+    assert.equal(revised.exitCode, 0, JSON.stringify(revised.body));
+    assert.equal(revised.body.runId, first.body.runId);
+
+    const cp = await createKernelControlPlane({
+      projectRoot,
+      runtimeHome,
+      env: { ...env, MOON_RELAY_KERNEL_PROVIDER: 'codex', MOON_RELAY_KERNEL_SESSION_ID: 'codex:plan-host-s1' },
+    });
+    try {
+      const persistedRun = await cp.getRun(first.body.runId);
+      assert.ok(persistedRun);
+      assert.ok((persistedRun.contractRevision ?? 0) >= 2);
+      assert.deepEqual(persistedRun.taskContract?.constraints, ['실제 검증은 폐쇄망에서 수행한다.']);
+    } finally {
+      await cp.close();
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('Stage 1 compatibility: explicit --contract-json allowedPaths remains enforced', async () => {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'kernel-plan-legacy-scope-')));
+  const projectRoot = path.join(root, 'repo');
+  const runtimeHome = path.join(root, 'runtime');
+  const contractPath = path.join(root, 'contract.json');
+  const reportPath = path.join(root, 'report.json');
+  const env = cleanEnv();
+
+  try {
+    await mkdir(runtimeHome, { recursive: true });
+    await initGitRepo(projectRoot, {
+      'package.json': JSON.stringify({ name: 'legacy-scope', scripts: { test: 'node -e "process.exit(0)"' } }),
+      'src/a.ts': 'export const a = 1;\n',
+      'src/b.ts': 'export const b = 1;\n',
+    });
+    await writeFile(contractPath, JSON.stringify({
+      objective: 'Update only src/a.ts',
+      acceptance: ['src/a.ts updated'],
+      allowedPaths: ['src/a.ts'],
+      strictBoundedScope: true,
+    }), 'utf8');
+
+    const invoke = async (args: string[]) => {
+      const stdout: string[] = [];
+      const stderr: string[] = [];
+      const res = await kernelMain(
+        [
+          ...args,
+          '--project-root', projectRoot,
+          '--runtime-home', runtimeHome,
+          '--provider', 'codex',
+          '--session-id', 'codex:legacy-scope-s1',
+          '--json',
+        ],
+        {
+          cwd: projectRoot,
+          env,
+          managedRuntimeHome: process.cwd(),
+          stdout: (value) => stdout.push(String(value)),
+          stderr: (value) => stderr.push(String(value)),
+        },
+      );
+      return { exitCode: res.exitCode, body: JSON.parse((stdout.length > 0 ? stdout : stderr).join('\n')) };
+    };
+
+    const started = await invoke(['next', '--contract-json', contractPath]);
+    assert.equal(started.exitCode, 0, JSON.stringify(started.body));
+    await writeFile(path.join(projectRoot, 'src/b.ts'), 'export const b = 2;\n', 'utf8');
+    await writeFile(reportPath, JSON.stringify({
+      summary: 'Touched src/b.ts outside allowedPaths',
+      changedPaths: ['src/b.ts'],
+    }), 'utf8');
+
+    const reported = await invoke(['report', started.body.runId, '--report-json', reportPath]);
+    assert.equal(reported.body.status, 'scope-rejected', JSON.stringify(reported.body));
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});

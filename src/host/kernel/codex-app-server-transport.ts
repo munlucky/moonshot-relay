@@ -39,6 +39,12 @@ export interface CodexAppServerTurn {
   // Explicit Host-only opt-in. The reservation root must be inaccessible to
   // the Worker sandbox; this does not change the default read-only transport.
   writableWorker?: { reservationRoot: string } | null;
+  // When false, asks Codex App Server to persist the thread on disk so a later
+  // Host process can resume the same conversation via `resumeThreadId`.
+  ephemeral?: boolean;
+  // Resume an existing persisted Codex thread (`thread/resume`) instead of
+  // starting a new thread (`thread/start`).
+  resumeThreadId?: string | null;
 }
 
 export interface CodexAppServerTurnResult {
@@ -79,10 +85,20 @@ export interface CodexAppServerInterruptResult {
   writerExitVerified: false;
 }
 
+export interface CodexAppServerProcessInfo {
+  pid: number | null;
+  pgid: number | null;
+  detached: boolean;
+  startedAt: Date;
+  executable: string;
+  args: string[];
+}
+
 export interface CodexAppServerTransport {
   runTurn(input: CodexAppServerTurn, options?: { freshForRun?: string }): Promise<CodexAppServerTurnResult>;
   compactContext(): Promise<CodexContextCompaction>;
   observeTurn(): CodexAppServerTurnObservation;
+  processInfo(): CodexAppServerProcessInfo;
   currentTurnSettlement(): Promise<CodexAppServerTurnResult['turnStatus']> | null;
   interruptActiveTurn(): Promise<CodexAppServerInterruptResult>;
   close(): Promise<{ appServerExited: boolean; writerExitVerified: false }>;
@@ -100,6 +116,9 @@ export interface CodexAppServerTransportOptions {
   requestTimeoutMs?: number;
   clientName?: string;
   retainReadOnlyThreadForRun?: string;
+  // Spawn the App Server in its own POSIX process group so the Host can retire
+  // the entire Writer process group before entering verification/settlement.
+  detachedProcessGroup?: boolean;
 }
 
 const MAX_LINE_BYTES = 4 * 1024 * 1024;
@@ -223,8 +242,10 @@ export async function createCodexAppServerTransport({
   requestTimeoutMs = DEFAULT_REQUEST_TIMEOUT_MS,
   clientName = 'moonshot-relay-host',
   retainReadOnlyThreadForRun,
+  detachedProcessGroup = false,
 }: CodexAppServerTransportOptions = {}): Promise<CodexAppServerTransport> {
   const retainReadOnlyThread = Boolean(name(retainReadOnlyThreadForRun));
+  const useDetachedGroup = detachedProcessGroup === true && process.platform !== 'win32';
   const timeout = timeBudget(requestTimeoutMs, DEFAULT_REQUEST_TIMEOUT_MS);
   if (!name(executable) || !Array.isArray(args) || !args.every(name) || !name(clientName)) {
     throw error('codex_app_server_launch_invalid');
@@ -233,10 +254,13 @@ export async function createCodexAppServerTransport({
   const launch = process.platform === 'win32' && executable === 'codex'
     ? await windowsCodexLaunch(path.resolve(cwd || process.cwd()), env)
     : { executable, env };
-  // Only the one process spawned here is owned. No killpg or descendant claim.
+  const startedAt = new Date();
   const child: ChildProcessWithoutNullStreams = spawn(launch.executable, args, {
     cwd, env: launch.env, stdio: ['pipe', 'pipe', 'pipe'], shell: false,
+    ...(useDetachedGroup ? { detached: true } : {}),
   });
+  const childPid = typeof child.pid === 'number' && Number.isInteger(child.pid) && child.pid > 0 ? child.pid : null;
+  const childPgid = useDetachedGroup && childPid !== null ? childPid : null;
   child.stderr.resume(); // Consume stderr without exposing credentials or logs.
   let exited = false;
   let drained = false;
@@ -301,11 +325,19 @@ export async function createCodexAppServerTransport({
         if (exited) finish();
       });
       if (!exited && child.pid !== undefined) {
+        if (childPgid !== null) {
+          try { process.kill(-childPgid, 'SIGTERM'); } catch { /* Group may already have exited. */ }
+        }
         child.kill('SIGTERM');
         if (!await waitForExit(2000)) {
+          if (childPgid !== null) {
+            try { process.kill(-childPgid, 'SIGKILL'); } catch { /* Group may already have exited. */ }
+          }
           child.kill('SIGKILL');
           await waitForExit(2000);
         }
+      } else if (childPgid !== null) {
+        try { process.kill(-childPgid, 'SIGTERM'); } catch { /* Group already retired. */ }
       }
       // A spawn failure has no owned PID. A close event also waits for inherited
       // pipe handles, and must not be confused with the server's exit event.
@@ -499,6 +531,17 @@ export async function createCodexAppServerTransport({
       };
     },
 
+    processInfo() {
+      return {
+        pid: childPid,
+        pgid: childPgid,
+        detached: useDetachedGroup,
+        startedAt,
+        executable: launch.executable,
+        args: [...args],
+      };
+    },
+
     currentTurnSettlement() {
       return turnSettlement;
     },
@@ -514,7 +557,7 @@ export async function createCodexAppServerTransport({
       return sendInterrupt();
     },
 
-    async runTurn({ cwd: requestedCwd, prompt, developerInstructions, model, effort, timeoutMs: turnTimeout, executionOwner = null, onNativeExecution = null, onReady = undefined, outputSchema = undefined, onUsage = undefined, toolPolicy = undefined, writableWorker = null }, { freshForRun } = {}) {
+    async runTurn({ cwd: requestedCwd, prompt, developerInstructions, model, effort, timeoutMs: turnTimeout, executionOwner = null, onNativeExecution = null, onReady = undefined, outputSchema = undefined, onUsage = undefined, toolPolicy = undefined, writableWorker = null, ephemeral = true, resumeThreadId = null }, { freshForRun } = {}) {
       if (closed || poisoned || exited) throw error('codex_app_server_unavailable');
       if (active) throw error('codex_app_server_turn_already_running');
       if (!name(prompt) || !name(model) || !name(effort) || !name(requestedCwd)) {
@@ -688,12 +731,21 @@ export async function createCodexAppServerTransport({
             apps: { ...disableCatalog('apps'), _default: { enabled: false, default_tools_enabled: false } },
           };
         }
-        const thread = reusedThread?.response ?? await rpc('thread/start', {
-          cwd: workspace, sandbox: writableWorker ? 'workspace-write' : 'read-only',
-          approvalPolicy: 'never', ephemeral: true, model,
-          ...(developerInstructions === undefined ? {} : { developerInstructions }),
-          config: { model_reasoning_effort: effort, ...noToolsConfig },
-        });
+        const resumeId = name(resumeThreadId);
+        const thread = reusedThread?.response ?? (resumeId
+          ? await rpc('thread/resume', {
+              threadId: resumeId,
+              cwd: workspace, sandbox: writableWorker ? 'workspace-write' : 'read-only',
+              approvalPolicy: 'never', model,
+              ...(developerInstructions === undefined ? {} : { developerInstructions }),
+              config: { model_reasoning_effort: effort, ...noToolsConfig },
+            })
+          : await rpc('thread/start', {
+              cwd: workspace, sandbox: writableWorker ? 'workspace-write' : 'read-only',
+              approvalPolicy: 'never', ephemeral: ephemeral !== false, model,
+              ...(developerInstructions === undefined ? {} : { developerInstructions }),
+              config: { model_reasoning_effort: effort, ...noToolsConfig },
+            }));
         const threadId = name(object(thread.thread)?.id);
         if (!threadId) throw error('codex_app_server_thread_missing');
         if (freshForRun !== undefined && threadId === retainedThread?.id) {

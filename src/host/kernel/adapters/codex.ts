@@ -267,6 +267,71 @@ export const CODEX_WORKER_OUTPUT_SCHEMA = Object.freeze({
   additionalProperties: false,
 });
 
+// Minimal 3-field exit schema for Host-managed plan execution (`kernel next --plan`).
+// The Host observes Git changes and verification commands directly, so the model
+// reports only readiness/blocking intent and a concise human summary.
+export const CODEX_PLAN_WORKER_OUTPUT_SCHEMA = Object.freeze({
+  type: 'object',
+  properties: {
+    status: { type: 'string', enum: ['ready', 'blocked'] },
+    summary: { type: 'string' },
+    blocker: { type: ['string', 'null'] },
+  },
+  required: ['status', 'summary', 'blocker'],
+  additionalProperties: false,
+});
+
+export interface PlanWorkerOutput {
+  status: 'ready' | 'blocked';
+  summary: string;
+  blocker: string | null;
+}
+
+export const parsePlanWorkerOutput = (
+  raw: string | null | undefined,
+): { ok: true; output: PlanWorkerOutput } | { ok: false; failureCode: string } => {
+  if (typeof raw !== 'string' || !raw.trim()) {
+    return { ok: false, failureCode: 'host_worker_report_missing' };
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return { ok: false, failureCode: 'host_worker_report_invalid' };
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return { ok: false, failureCode: 'host_worker_report_invalid' };
+  }
+  const candidate = parsed as Record<string, unknown>;
+  const keys = Object.keys(candidate);
+  if (keys.length !== 3 || !['status', 'summary', 'blocker'].every((key) => Object.hasOwn(candidate, key))) {
+    return { ok: false, failureCode: 'host_worker_report_invalid' };
+  }
+  const status = candidate.status;
+  const summary = candidate.summary;
+  const blocker = candidate.blocker;
+  if ((status !== 'ready' && status !== 'blocked')
+    || typeof summary !== 'string'
+    || !summary.trim()
+    || (blocker !== null && typeof blocker !== 'string')) {
+    return { ok: false, failureCode: 'host_worker_report_invalid' };
+  }
+  if (status === 'ready' && blocker !== null && blocker.trim().length > 0) {
+    return { ok: false, failureCode: 'host_worker_report_invalid' };
+  }
+  if (status === 'blocked' && (!blocker || !blocker.trim())) {
+    return { ok: false, failureCode: 'host_worker_blocker_reason_missing' };
+  }
+  return {
+    ok: true,
+    output: {
+      status,
+      summary: summary.trim(),
+      blocker: blocker === null ? null : blocker.trim(),
+    },
+  };
+};
+
 const assertWorkerOutcome = (value: unknown): UnknownRecord => {
   const record = asRecord(value);
   if (!['completed', 'blocked', 'failed'].includes(String(record.status || ''))) {
