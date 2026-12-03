@@ -27,6 +27,10 @@ import {
 } from './plan-intake.js';
 import { observeWorkspaceIdentity } from './workspace/workspace-identity.js';
 import type { NativeExecutionObservation } from './adapter-dispatch.js';
+import {
+  verifyWriterGroupExited,
+  type WriterExclusionVerification,
+} from './writer-exclusion.js';
 import { createFinalizationIncompleteError } from '../../kernel/run/invocation-resolver.js';
 import { createOpaqueRunId } from '../../kernel/run/run-identity.js';
 import { normalizeTaskContract } from '../../kernel/task/task-contract.js';
@@ -49,6 +53,9 @@ export interface PlanRunnerTurnRecord {
   commandEventCount: number;
   processInfo: CodexAppServerProcessInfo;
   appServerExited: boolean;
+  writerExclusion: WriterExclusionVerification | null;
+  reportStatus: string | null;
+  reportSettledCount: number;
 }
 
 export interface RunKernelPlanInput {
@@ -65,19 +72,23 @@ export interface RunKernelPlanInput {
   effort?: string | null;
   turnTimeoutMs?: number;
   transportOptions?: CodexAppServerTransportOptions;
+  verifyWriterExclusion?: (
+    processInfo: CodexAppServerProcessInfo,
+  ) => Promise<WriterExclusionVerification> | WriterExclusionVerification;
 }
 
 export interface RunKernelPlanResult {
   schemaVersion: 1;
   mode: 'plan-host';
   runId: string;
-  status: 'turn-completed' | 'completed' | 'blocked' | 'failed';
+  status: 'turn-completed' | 'completed' | 'in-progress' | 'evidence-failed' | 'blocked' | 'failed';
   failureCode: string | null;
   objective: string;
   acceptance: string[];
   threadId: string | null;
   turns: PlanRunnerTurnRecord[];
   changedPaths: string[];
+  report: UnknownRecord | null;
   next: UnknownRecord | null;
 }
 
@@ -212,6 +223,7 @@ export async function runKernelPlanSession({
   effort: explicitEffort = null,
   turnTimeoutMs = 600_000,
   transportOptions = undefined,
+  verifyWriterExclusion = undefined,
 }: RunKernelPlanInput): Promise<RunKernelPlanResult> {
   const intake = parsePlanToTaskContract(planText);
   const ownerRoot = await realpath(projectRoot);
@@ -240,6 +252,7 @@ export async function runKernelPlanSession({
       threadId: null,
       turns: [],
       changedPaths: [],
+      report: null,
       next: directive,
     };
   }
@@ -255,6 +268,7 @@ export async function runKernelPlanSession({
       threadId: null,
       turns: [],
       changedPaths: [],
+      report: null,
       next: directive,
     };
   }
@@ -273,6 +287,7 @@ export async function runKernelPlanSession({
       threadId: null,
       turns: [],
       changedPaths: [],
+      report: null,
       next: directive,
     };
   }
@@ -303,6 +318,7 @@ export async function runKernelPlanSession({
       threadId: null,
       turns: [],
       changedPaths: [],
+      report: null,
       next: directive,
     };
   }
@@ -355,9 +371,6 @@ export async function runKernelPlanSession({
   }
 
   const parsedOutput = parsePlanWorkerOutput(turnResult.finalMessage);
-  const workspaceObs = observeWorkspaceIdentity({ projectRoot: ownerRoot });
-  const changedPaths = Array.isArray(workspaceObs.changedPaths) ? [...workspaceObs.changedPaths].sort() : [];
-
   const turnRecord: PlanRunnerTurnRecord = {
     attemptNumber: 1,
     stepId: currentStep.stepId,
@@ -369,10 +382,13 @@ export async function runKernelPlanSession({
     turnStatus: turnResult.turnStatus,
     workerOutput: parsedOutput.ok ? parsedOutput.output : null,
     workerOutputFailureCode: parsedOutput.ok ? null : parsedOutput.failureCode,
-    changedPaths,
+    changedPaths: [],
     commandEventCount: commandEvents.length,
     processInfo,
     appServerExited,
+    writerExclusion: null,
+    reportStatus: null,
+    reportSettledCount: 0,
   };
 
   if (turnResult.turnStatus !== 'completed') {
@@ -386,7 +402,8 @@ export async function runKernelPlanSession({
       acceptance: intake.acceptance,
       threadId: turnRecord.threadId,
       turns: [turnRecord],
-      changedPaths,
+      changedPaths: [],
+      report: null,
       next: directive,
     };
   }
@@ -402,7 +419,8 @@ export async function runKernelPlanSession({
       acceptance: intake.acceptance,
       threadId: turnRecord.threadId,
       turns: [turnRecord],
-      changedPaths,
+      changedPaths: [],
+      report: null,
       next: directive,
     };
   }
@@ -418,22 +436,108 @@ export async function runKernelPlanSession({
       acceptance: intake.acceptance,
       threadId: turnRecord.threadId,
       turns: [turnRecord],
-      changedPaths,
+      changedPaths: [],
+      report: null,
       next: directive,
     };
   }
+
+  // Verify OS-level Writer exclusion BEFORE observing the workspace or
+  // entering Kernel verification/settlement.
+  const exclusion = verifyWriterExclusion
+    ? await verifyWriterExclusion(processInfo)
+    : await verifyWriterGroupExited(processInfo);
+  turnRecord.writerExclusion = exclusion;
+  if (!exclusion.verified) {
+    return {
+      schemaVersion: 1,
+      mode: 'plan-host',
+      runId,
+      status: 'blocked',
+      failureCode: exclusion.reason || 'writer_exclusion_unconfirmed',
+      objective: intake.objective,
+      acceptance: intake.acceptance,
+      threadId: turnRecord.threadId,
+      turns: [turnRecord],
+      changedPaths: [],
+      report: null,
+      next: directive,
+    };
+  }
+
+  const preReportObs = observeWorkspaceIdentity({ projectRoot: ownerRoot });
+  const observedChangedPaths = Array.isArray(preReportObs.changedPaths)
+    ? [...preReportObs.changedPaths].sort()
+    : [];
+  turnRecord.changedPaths = observedChangedPaths;
+
+  // Host attaches canonical Step/Attempt/Capsule attribution and omits
+  // changedPaths so Kernel derives the authoritative Git change set.
+  const settledAttempts = new Set<string>();
+  let reportResult: UnknownRecord = {};
+  if (!settledAttempts.has(attempt.attemptId)) {
+    settledAttempts.add(attempt.attemptId);
+    reportResult = asRecord(await controlPlane.report(runId, {
+      summary: parsedOutput.output.summary,
+      stepId: currentStep.stepId,
+      attemptId: attempt.attemptId,
+      ...(capsuleId ? { capsuleId } : {}),
+      planRevision: run.planRevision,
+    }));
+    turnRecord.reportSettledCount += 1;
+    turnRecord.reportStatus = typeof reportResult.status === 'string' ? reportResult.status : null;
+  }
+
+  const postReportObs = observeWorkspaceIdentity({ projectRoot: ownerRoot });
+  const reportNext = asRecord(reportResult.next);
+  const reportNextAction = asRecord(reportNext.action);
+  const executedEntries = Array.isArray(reportResult.executed)
+    ? reportResult.executed.map(asRecord)
+    : [];
+  const driftedDuringVerification = postReportObs.identity !== preReportObs.identity
+    || executedEntries.some((entry) => entry.workspaceMutatedByProof === true);
+
+  if (driftedDuringVerification) {
+    return {
+      schemaVersion: 1,
+      mode: 'plan-host',
+      runId,
+      status: 'blocked',
+      failureCode: 'workspace_drifted_during_verification',
+      objective: intake.objective,
+      acceptance: intake.acceptance,
+      threadId: turnRecord.threadId,
+      turns: [turnRecord],
+      changedPaths: observedChangedPaths,
+      report: reportResult,
+      next: reportNext,
+    };
+  }
+
+  const finalStatus: RunKernelPlanResult['status'] = (
+    reportResult.status === 'completed' || reportNextAction.type === 'done'
+  )
+    ? 'completed'
+    : reportResult.status === 'evidence-failed'
+      ? 'evidence-failed'
+      : reportResult.status === 'in-progress'
+        ? 'in-progress'
+        : 'blocked';
 
   return {
     schemaVersion: 1,
     mode: 'plan-host',
     runId,
-    status: 'turn-completed',
-    failureCode: null,
+    status: finalStatus,
+    failureCode: finalStatus === 'completed'
+      ? null
+      : String(reportResult.blockedReason || reportResult.errorCode || reportResult.status || 'plan_report_unsettled'),
     objective: intake.objective,
     acceptance: intake.acceptance,
     threadId: turnRecord.threadId,
     turns: [turnRecord],
-    changedPaths,
-    next: directive,
+    changedPaths: observedChangedPaths,
+    report: reportResult,
+    next: reportNext,
   };
 }

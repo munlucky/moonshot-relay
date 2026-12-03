@@ -6,6 +6,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { main as kernelMain } from '../src/cli/moon-relay-kernel.js';
 import { parsePlanToTaskContract } from '../src/host/kernel/plan-intake.js';
+import { runKernelPlanSession } from '../src/host/kernel/plan-runner.js';
+import { verifyWriterGroupExited } from '../src/host/kernel/writer-exclusion.js';
 import { createKernelControlPlane } from '../src/host/kernel/control-plane-runtime.js';
 
 const FINITE_PLAN_APP_SERVER = String.raw`
@@ -208,15 +210,21 @@ test('Stage 1: kernel next --plan starts first writable turn with 3-field schema
 
     const first = await invokePlan([], {
       writeFile: { path: 'config.cjs', content: 'module.exports = { persisted: true };\n' },
+      reply: {
+        status: 'blocked',
+        summary: 'Implemented config storage but external closed-network check is pending.',
+        blocker: 'Closed-network environment confirmation required',
+      },
     });
-    assert.equal(first.exitCode, 0, JSON.stringify(first.body));
+    assert.equal(first.exitCode, 1, JSON.stringify(first.body));
     assert.equal(first.body.mode, 'plan-host');
-    assert.equal(first.body.status, 'turn-completed');
+    assert.equal(first.body.status, 'blocked');
+    assert.equal(first.body.failureCode, 'Closed-network environment confirmation required');
     assert.ok(first.body.runId);
     assert.ok(first.body.threadId);
-    assert.deepEqual(first.body.changedPaths, ['config.cjs']);
     assert.equal(first.body.turns.length, 1);
-    assert.equal(first.body.turns[0].workerOutput.status, 'ready');
+    assert.equal(first.body.turns[0].workerOutput.status, 'blocked');
+    assert.equal(first.body.turns[0].reportSettledCount, 0);
     assert.equal(first.body.turns[0].appServerExited, true);
 
     const events = (await readFile(logPath, 'utf8')).trim().split('\n').map((line) => JSON.parse(line));
@@ -227,7 +235,7 @@ test('Stage 1: kernel next --plan starts first writable turn with 3-field schema
     assert.deepEqual(turnStart.outputSchemaKeys, ['blocker', 'status', 'summary']);
     assert.deepEqual(turnStart.sandboxPolicy.writableRoots, [projectRoot]);
 
-    // Updating the plan on the same active Run revises that Run rather than creating a second Run.
+    // Updating the plan on the same active/blocked Run revises that Run and settles via Host attribution.
     await writeFile(
       planPath,
       [
@@ -238,9 +246,19 @@ test('Stage 1: kernel next --plan starts first writable turn with 3-field schema
       ].join('\n'),
       'utf8',
     );
-    const revised = await invokePlan();
+    const revised = await invokePlan([], {
+      reply: {
+        status: 'ready',
+        summary: 'Verified local implementation after plan update.',
+        blocker: null,
+      },
+    });
     assert.equal(revised.exitCode, 0, JSON.stringify(revised.body));
     assert.equal(revised.body.runId, first.body.runId);
+    assert.equal(revised.body.status, 'completed');
+    assert.deepEqual(revised.body.changedPaths, ['config.cjs']);
+    assert.equal(revised.body.turns[0].writerExclusion.verified, true);
+    assert.equal(revised.body.turns[0].reportSettledCount, 1);
 
     const cp = await createKernelControlPlane({
       projectRoot,
@@ -250,8 +268,89 @@ test('Stage 1: kernel next --plan starts first writable turn with 3-field schema
     try {
       const persistedRun = await cp.getRun(first.body.runId);
       assert.ok(persistedRun);
+      assert.equal(persistedRun.status, 'completed');
       assert.ok((persistedRun.contractRevision ?? 0) >= 2);
       assert.deepEqual(persistedRun.taskContract?.constraints, ['실제 검증은 폐쇄망에서 수행한다.']);
+    } finally {
+      await cp.close();
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('Stage 2: writer exclusion blocks settlement when surviving descendants remain', async () => {
+  const exclusion = await verifyWriterGroupExited(
+    {
+      pid: 42000,
+      pgid: 42000,
+      detached: true,
+      startedAt: new Date(),
+      executable: process.execPath,
+      args: ['fixture.cjs'],
+    },
+    {
+      platform: 'darwin',
+      settleWaitMs: 5,
+      signalProcessGroup: () => {},
+      readPosixProcessTable: () => ({
+        ok: true,
+        rows: [
+          { pid: 42001, ppid: 42000, pgid: 42000 },
+        ],
+      }),
+    },
+  );
+  assert.equal(exclusion.verified, false);
+  assert.equal(exclusion.reason, 'writer_exclusion_survivors_detected');
+  assert.deepEqual(exclusion.survivors, [42001]);
+
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'kernel-plan-stage2-exclusion-')));
+  const projectRoot = path.join(root, 'repo');
+  const runtimeHome = path.join(root, 'runtime');
+  const serverPath = path.join(root, 'finite-plan-server.cjs');
+  const logPath = path.join(root, 'events.jsonl');
+  const env = cleanEnv();
+
+  try {
+    await mkdir(runtimeHome, { recursive: true });
+    await initGitRepo(projectRoot, {
+      'package.json': JSON.stringify({ name: 'exclusion-fixture', scripts: { test: 'node -e "process.exit(0)"' } }),
+      'app.cjs': 'module.exports = 1;\n',
+    });
+    await writeFile(serverPath, FINITE_PLAN_APP_SERVER, 'utf8');
+    const cp = await createKernelControlPlane({
+      projectRoot,
+      runtimeHome,
+      env: { ...env, MOON_RELAY_KERNEL_PROVIDER: 'codex', MOON_RELAY_KERNEL_SESSION_ID: 'codex:exclusion-s2' },
+    });
+    try {
+      const result = await runKernelPlanSession({
+        controlPlane: cp,
+        projectRoot,
+        runtimeHome,
+        planText: 'Update app.cjs to return 2.',
+        model: 'fixture-model',
+        effort: 'medium',
+        transportOptions: {
+          executable: process.execPath,
+          args: [serverPath, JSON.stringify({
+            logPath,
+            writeFile: { path: 'app.cjs', content: 'module.exports = 2;\n' },
+          })],
+        },
+        verifyWriterExclusion: async () => ({
+          verified: false,
+          mechanism: 'posix-process-group',
+          reason: 'writer_exclusion_survivors_detected',
+          survivors: [99999],
+        }),
+      });
+      assert.equal(result.status, 'blocked');
+      assert.equal(result.failureCode, 'writer_exclusion_survivors_detected');
+      assert.equal(result.turns[0]!.reportSettledCount, 0);
+      const run = await cp.getRun(result.runId);
+      assert.notEqual(run?.status, 'completed');
     } finally {
       await cp.close();
     }
