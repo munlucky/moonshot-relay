@@ -673,6 +673,7 @@ try {
             .filter((id): id is string => typeof id === 'string' && id.length > 0),
           model: getArgValue('--model'),
           effort: getArgValue('--effort'),
+          ...(getArgValue('--max-turns') ? { maxTurns: Number(getArgValue('--max-turns')) } : {}),
           ...(options.planTransportOptions ? { transportOptions: options.planTransportOptions } : {}),
         });
         emitOutput(

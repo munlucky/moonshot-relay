@@ -9,6 +9,7 @@ import { parsePlanToTaskContract } from '../src/host/kernel/plan-intake.js';
 import { runKernelPlanSession } from '../src/host/kernel/plan-runner.js';
 import { verifyWriterGroupExited } from '../src/host/kernel/writer-exclusion.js';
 import { createKernelControlPlane } from '../src/host/kernel/control-plane-runtime.js';
+import { compileRunObligations } from '../src/kernel/run/obligation-compiler.js';
 
 const FINITE_PLAN_APP_SERVER = String.raw`
 const fs = require('node:fs');
@@ -414,6 +415,255 @@ test('Stage 1 compatibility: explicit --contract-json allowedPaths remains enfor
 
     const reported = await invoke(['report', started.body.runId, '--report-json', reportPath]);
     assert.equal(reported.body.status, 'scope-rejected', JSON.stringify(reported.body));
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('Stage 3 contrast A: unplanned behavioral acceptance cannot be satisfied by lint/build alone on default tier', () => {
+  const obligations = compileRunObligations({
+    requiredChecks: ['default'],
+    contract: {
+      objective: 'Persist CLI configuration across restarts',
+      behaviorChanging: true,
+      acceptance: [
+        { id: 'AC-1', statement: '프로세스를 재시작해도 저장값이 유지되도록 한다.', evidencePlan: null },
+      ],
+    },
+    commands: [
+      { commandRef: 'lint', commandClass: 'static-analysis', ecosystem: 'node', command: 'npm', args: ['run', 'lint'], source: 'package.json', declaration: 'scripts.lint' },
+      { commandRef: 'build', commandClass: 'build', ecosystem: 'node', command: 'npm', args: ['run', 'build'], source: 'package.json', declaration: 'scripts.build' },
+    ],
+  });
+  const defaultObligation = obligations.find((entry) => entry.obligationId === 'default');
+  assert.ok(defaultObligation);
+  assert.deepEqual(defaultObligation.allowedCommandRefs, []);
+  assert.equal(defaultObligation.satisfiable, false);
+});
+
+test('Stage 3 contrast B: CLI memory-only defect triggers automatic thread/resume fix and completes only after cross-process persistence passes', async () => {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'kernel-plan-stage3-cli-')));
+  const projectRoot = path.join(root, 'repo');
+  const runtimeHome = path.join(root, 'runtime');
+  const planPath = path.join(root, 'plan.md');
+  const serverPath = path.join(root, 'cli-fix-server.cjs');
+  const logPath = path.join(root, 'events.jsonl');
+  const env = cleanEnv();
+
+  const defectiveCli = String.raw`
+const args = process.argv.slice(2);
+const mem = new Map();
+if (args[0] === '--version') {
+  console.log('1.0.0');
+  process.exit(0);
+}
+if (args[0] === 'set') {
+  mem.set(args[1], args[2]);
+  console.log('saved');
+  process.exit(0);
+}
+if (args[0] === 'get') {
+  console.log(mem.get(args[1]) || '');
+  process.exit(0);
+}
+process.exit(1);
+`;
+
+  const fixedCli = String.raw`
+const fs = require('node:fs');
+const path = require('node:path');
+const args = process.argv.slice(2);
+const configDir = process.env.CLI_CONFIG_DIR || process.cwd();
+const configFile = path.join(configDir, 'config.json');
+const load = () => (fs.existsSync(configFile) ? JSON.parse(fs.readFileSync(configFile, 'utf8')) : {});
+if (args[0] === '--version') {
+  console.log('1.0.0');
+  process.exit(0);
+}
+if (args[0] === 'set') {
+  fs.mkdirSync(configDir, { recursive: true });
+  const data = load();
+  data[args[1]] = args[2];
+  fs.writeFileSync(configFile, JSON.stringify(data), 'utf8');
+  console.log('saved');
+  process.exit(0);
+}
+if (args[0] === 'get') {
+  const data = load();
+  console.log(data[args[1]] || '');
+  process.exit(0);
+}
+process.exit(1);
+`;
+
+  const testScript = String.raw`
+const assert = require('node:assert/strict');
+const { spawnSync } = require('node:child_process');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+
+// 1. Legacy compatibility
+const ver = spawnSync(process.execPath, ['cli.cjs', '--version'], { encoding: 'utf8' });
+assert.equal(ver.status, 0);
+assert.equal(ver.stdout.trim(), '1.0.0');
+
+// 2. Process A saves non-default value and exits; Process B reads it in isolated config dir
+const cfgDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cli-cfg-'));
+try {
+  const procA = spawnSync(process.execPath, ['cli.cjs', 'set', 'theme', 'solarized-dark'], {
+    encoding: 'utf8',
+    env: { ...process.env, CLI_CONFIG_DIR: cfgDir },
+  });
+  assert.equal(procA.status, 0, procA.stderr || procA.stdout);
+
+  const procB = spawnSync(process.execPath, ['cli.cjs', 'get', 'theme'], {
+    encoding: 'utf8',
+    env: { ...process.env, CLI_CONFIG_DIR: cfgDir },
+  });
+  assert.equal(procB.status, 0, procB.stderr || procB.stdout);
+  assert.equal(procB.stdout.trim(), 'solarized-dark', 'Expected persisted value in Process B, got: ' + JSON.stringify(procB.stdout.trim()));
+} finally {
+  fs.rmSync(cfgDir, { recursive: true, force: true });
+}
+`;
+
+  const multiTurnServer = String.raw`
+const fs = require('node:fs');
+const path = require('node:path');
+const readline = require('node:readline');
+
+const config = JSON.parse(process.argv[2]);
+const send = (message) => process.stdout.write(JSON.stringify(message) + '\n');
+let resumed = false;
+
+readline.createInterface({ input: process.stdin }).on('line', (line) => {
+  const { id, method, params } = JSON.parse(line);
+  if (method === 'initialize') return send({ id, result: { userAgent: 'cli-fix-fixture' } });
+  if (method === 'thread/start') {
+    const threadId = 'cli-persist-thread-1';
+    resumed = false;
+    fs.appendFileSync(config.logPath, JSON.stringify({ event: 'thread/start', threadId, ephemeral: params.ephemeral }) + '\n');
+    return send({ id, result: { thread: { id: threadId }, model: params.model, reasoningEffort: 'medium' } });
+  }
+  if (method === 'thread/resume') {
+    resumed = true;
+    fs.appendFileSync(config.logPath, JSON.stringify({ event: 'thread/resume', threadId: params.threadId }) + '\n');
+    return send({ id, result: { thread: { id: params.threadId }, model: params.model, reasoningEffort: 'medium' } });
+  }
+  if (method !== 'turn/start') return;
+
+  const turnId = (resumed ? 'fix-turn-' : 'impl-turn-') + Date.now();
+  const promptText = String(params.input?.[0]?.text || '');
+  fs.appendFileSync(config.logPath, JSON.stringify({
+    event: 'turn/start',
+    threadId: params.threadId,
+    resumed,
+    hasFailureContext: /Verification failed|Unmet Requirements/i.test(promptText),
+  }) + '\n');
+
+  fs.writeFileSync(
+    path.join(params.cwd, 'cli.cjs'),
+    resumed ? config.fixedCli : config.defectiveCli,
+    'utf8',
+  );
+
+  send({ id, result: { turn: { id: turnId, status: 'inProgress' } } });
+  send({
+    method: 'item/completed',
+    params: {
+      threadId: params.threadId,
+      turnId,
+      item: {
+        type: 'agentMessage',
+        id: 'final-' + turnId,
+        phase: 'final_answer',
+        text: JSON.stringify({
+          status: 'ready',
+          summary: resumed ? 'Persisted CLI config to JSON file across restarts.' : 'Added CLI set/get commands.',
+          blocker: null,
+        }),
+      },
+    },
+  });
+  send({
+    method: 'turn/completed',
+    params: { threadId: params.threadId, turn: { id: turnId, status: 'completed' } },
+  });
+});
+`;
+
+  try {
+    await mkdir(runtimeHome, { recursive: true });
+    await initGitRepo(projectRoot, {
+      'package.json': JSON.stringify({
+        name: 'cli-persist-fixture',
+        scripts: {
+          lint: 'node -e "process.exit(0)"',
+          test: 'node test.cjs',
+        },
+      }),
+      'cli.cjs': 'if (process.argv[2] === "--version") { console.log("1.0.0"); process.exit(0); } process.exit(1);\n',
+      'test.cjs': testScript,
+    });
+    await writeFile(serverPath, multiTurnServer, 'utf8');
+    await writeFile(
+      planPath,
+      '설정을 저장하는 CLI를 구현하고, 프로세스를 재시작해도 저장값이 유지되도록 한다. 기존 명령과 호환되어야 한다.\n',
+      'utf8',
+    );
+
+    const stdout: string[] = [];
+    const stderr: string[] = [];
+    const res = await kernelMain(
+      [
+        'next',
+        '--plan', planPath,
+        '--project-root', projectRoot,
+        '--runtime-home', runtimeHome,
+        '--provider', 'codex',
+        '--session-id', 'codex:stage3-cli-auto-fix',
+        '--model', 'fixture-model',
+        '--effort', 'medium',
+        '--json',
+      ],
+      {
+        cwd: projectRoot,
+        env,
+        managedRuntimeHome: process.cwd(),
+        stdout: (value) => stdout.push(String(value)),
+        stderr: (value) => stderr.push(String(value)),
+        planTransportOptions: {
+          executable: process.execPath,
+          args: [serverPath, JSON.stringify({ logPath, defectiveCli, fixedCli })],
+        },
+      },
+    );
+
+    const body = JSON.parse((stdout.length > 0 ? stdout : stderr).join('\n'));
+    assert.equal(res.exitCode, 0, JSON.stringify(body));
+    assert.equal(body.status, 'completed');
+    assert.equal(body.turns.length, 2);
+    assert.equal(body.turns[0].resumedThread, false);
+    assert.equal(body.turns[0].reportStatus, 'evidence-failed');
+    assert.equal(body.turns[0].writerExclusion.verified, true);
+    assert.equal(body.turns[0].reportSettledCount, 1);
+
+    assert.equal(body.turns[1].resumedThread, true);
+    assert.equal(body.turns[1].threadId, body.turns[0].threadId);
+    assert.equal(body.turns[1].reportStatus, 'completed');
+    assert.equal(body.turns[1].writerExclusion.verified, true);
+    assert.equal(body.turns[1].reportSettledCount, 1);
+
+    assert.ok(Array.isArray(body.requirements) && body.requirements.length === 2);
+    assert.ok(body.requirements.every((req: { status: string }) => req.status === 'verified'));
+
+    const events = (await readFile(logPath, 'utf8')).trim().split('\n').map((line) => JSON.parse(line));
+    assert.equal(events.filter((e) => e.event === 'thread/start').length, 1);
+    assert.equal(events.filter((e) => e.event === 'thread/resume').length, 1);
+    const fixTurn = events.find((e) => e.event === 'turn/start' && e.resumed === true);
+    assert.ok(fixTurn);
+    assert.equal(fixTurn.hasFailureContext, true);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

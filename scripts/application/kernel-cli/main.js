@@ -641,6 +641,7 @@ export async function runKernelCliApplication(argv = [], options = {}) {
                             .filter((id) => typeof id === 'string' && id.length > 0),
                         model: getArgValue('--model'),
                         effort: getArgValue('--effort'),
+                        ...(getArgValue('--max-turns') ? { maxTurns: Number(getArgValue('--max-turns')) } : {}),
                         ...(options.planTransportOptions ? { transportOptions: options.planTransportOptions } : {}),
                     });
                     emitOutput(json

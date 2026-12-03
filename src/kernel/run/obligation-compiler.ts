@@ -714,14 +714,27 @@ export const compileRunObligations = ({
       },
     });
   }
+  const isBehaviorChanging = contract?.behaviorChanging === true
+    || asRecord(contract?.flags).behaviorChanging === true;
   for (const item of contract?.acceptance || []) {
     const obligationId = obligationForAcceptancePlan(item, tierObligations);
     if (!obligationId) {
       // Unplanned acceptance is covered by the tier obligations; coverage is
-      // still enforced at completion.
+      // still enforced at completion. For behavior-changing contracts, never
+      // allow static-analysis or build commands on `default` to satisfy
+      // behavioral acceptance criteria on their own.
       for (const check of tierObligations) {
         const existing = compiled.get(check);
-        if (existing) existing.acceptanceIds = [...new Set([...existing.acceptanceIds, item.id])];
+        if (!existing) continue;
+        existing.acceptanceIds = [...new Set([...existing.acceptanceIds, item.id])];
+        if (check === 'default' && isBehaviorChanging && existing.metadata?.evidencePlanCommandBinding !== true) {
+          const behavioralRefs = commandRefsForClasses({
+            classes: [...TEST_CLASSES, ...RUNTIME_CLASSES],
+            commands: projectCommands,
+          });
+          existing.allowedCommandRefs = [...new Set(behavioralRefs)];
+          existing.satisfiable = existing.allowedCommandRefs.length > 0;
+        }
       }
       continue;
     }

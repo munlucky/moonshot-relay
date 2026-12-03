@@ -1,7 +1,8 @@
 // Foreground CLI Host runner for `moon-relay-kernel next --plan <file>`.
 // Owns plan intake, Run binding/revision, writable Codex App Server turns,
-// and (in subsequent stages) OS Writer exclusion, attributed Kernel report
-// settlement, and automatic same-thread `fix` continuation.
+// OS Writer exclusion before verification, attributed Kernel report settlement,
+// automatic same-thread `fix` continuation via `thread/resume`, and
+// requirement-by-requirement final output.
 
 import path from 'node:path';
 import { mkdir, realpath } from 'node:fs/promises';
@@ -21,9 +22,12 @@ import { resolveCodexModelPolicy } from './codex-model-policy.js';
 import { createHostRoutingBridge } from './host-routing.js';
 import {
   buildPlanDeveloperInstructions,
+  buildPlanFixPrompt,
   buildPlanInitialPrompt,
   parsePlanToTaskContract,
+  type PlanFixContext,
   type PlanIntakeResult,
+  type PlanTaskContractInput,
 } from './plan-intake.js';
 import { observeWorkspaceIdentity } from './workspace/workspace-identity.js';
 import type { NativeExecutionObservation } from './adapter-dispatch.js';
@@ -37,6 +41,15 @@ import { normalizeTaskContract } from '../../kernel/task/task-contract.js';
 
 type KernelControlPlane = Awaited<ReturnType<typeof createKernelControlPlane>>;
 type UnknownRecord = Record<string, unknown>;
+
+export interface PlanRequirementOutcome {
+  id: string;
+  statement: string;
+  status: 'verified' | 'failed' | 'unverified';
+  commandRef: string | null;
+  evidenceDigest: string | null;
+  observed: string | null;
+}
 
 export interface PlanRunnerTurnRecord {
   attemptNumber: number;
@@ -70,8 +83,10 @@ export interface RunKernelPlanInput {
   locatorCandidateRunIds?: readonly string[];
   model?: string | null;
   effort?: string | null;
+  maxTurns?: number;
   turnTimeoutMs?: number;
   transportOptions?: CodexAppServerTransportOptions;
+  taskContractOverride?: Partial<PlanTaskContractInput>;
   verifyWriterExclusion?: (
     processInfo: CodexAppServerProcessInfo,
   ) => Promise<WriterExclusionVerification> | WriterExclusionVerification;
@@ -81,10 +96,11 @@ export interface RunKernelPlanResult {
   schemaVersion: 1;
   mode: 'plan-host';
   runId: string;
-  status: 'turn-completed' | 'completed' | 'in-progress' | 'evidence-failed' | 'blocked' | 'failed';
+  status: 'completed' | 'in-progress' | 'evidence-failed' | 'blocked' | 'failed';
   failureCode: string | null;
   objective: string;
   acceptance: string[];
+  requirements: PlanRequirementOutcome[];
   threadId: string | null;
   turns: PlanRunnerTurnRecord[];
   changedPaths: string[];
@@ -92,10 +108,16 @@ export interface RunKernelPlanResult {
   next: UnknownRecord | null;
 }
 
+const DEFAULT_MAX_TURNS = 6;
+
 const asRecord = (value: unknown): UnknownRecord => (
   value && typeof value === 'object' && !Array.isArray(value)
     ? value as UnknownRecord
     : {}
+);
+
+const asRecords = (value: unknown): UnknownRecord[] => (
+  Array.isArray(value) ? value.map(asRecord) : []
 );
 
 const resolvePlanModelAndEffort = ({
@@ -136,6 +158,7 @@ const resolvePlanModelAndEffort = ({
 const bootstrapPlanRun = async ({
   controlPlane,
   intake,
+  taskContract,
   explicitRunId = null,
   envRunId = null,
   invocationIntent = null,
@@ -144,6 +167,7 @@ const bootstrapPlanRun = async ({
 }: {
   controlPlane: KernelControlPlane;
   intake: PlanIntakeResult;
+  taskContract: PlanTaskContractInput;
   explicitRunId?: string | null;
   envRunId?: string | null;
   invocationIntent?: string | null;
@@ -164,14 +188,14 @@ const bootstrapPlanRun = async ({
       predecessorRunId: null,
       binding: null,
       reason: 'locator-unresolved-fresh-plan-run',
-      taskContract: normalizeTaskContract(intake.taskContract),
+      taskContract: normalizeTaskContract(taskContract),
       changeClass: null,
     };
   } else {
     invocation = controlPlane.resolveBoundInvocation({
       explicitRunId,
       envRunId: locatorUnresolved ? null : envRunId,
-      taskContract: intake.taskContract,
+      taskContract,
       invocationIntent: effectiveIntent,
     });
   }
@@ -181,7 +205,7 @@ const bootstrapPlanRun = async ({
     const successor = await controlPlane.startSuccessor({
       invocation,
       objective: intake.objective,
-      taskContract: intake.taskContract,
+      taskContract,
     });
     directive = asRecord(successor.next);
   } else if (invocation.mode === 'finalization-retry') {
@@ -192,7 +216,7 @@ const bootstrapPlanRun = async ({
     const ensured = await controlPlane.ensureRun({
       runId: invocation.runId,
       objective: intake.objective,
-      taskContract: intake.taskContract,
+      taskContract,
     });
     directive = asRecord(ensured.next);
   }
@@ -209,6 +233,109 @@ const bootstrapPlanRun = async ({
   return { runId, directive };
 };
 
+const buildRequirementOutcomes = async (
+  controlPlane: KernelControlPlane,
+  runId: string,
+): Promise<PlanRequirementOutcome[]> => {
+  const snapshot = asRecord(await controlPlane.status(runId));
+  const run = asRecord(snapshot.run);
+  const contract = asRecord(run.taskContract);
+  const acceptanceItems = asRecords(contract.acceptance);
+  const trust = asRecord(snapshot.trustAuthority);
+  const evidence = asRecord(trust.evidence);
+  const hardEvidence = asRecords(evidence.hard);
+  const requirements = asRecords(trust.requirements);
+
+  return acceptanceItems.map((item, index) => {
+    const id = typeof item.id === 'string' && item.id ? item.id : `AC-${index + 1}`;
+    const statement = typeof item.statement === 'string' ? item.statement : String(item.acceptance || '');
+    const boundReqs = requirements.filter((req) => (
+      Array.isArray(req.acceptanceIds) && req.acceptanceIds.map(String).includes(id)
+    ));
+    const boundHard = hardEvidence.filter((ev) => (
+      (Array.isArray(ev.acceptanceCoverage) && ev.acceptanceCoverage.map(String).includes(id))
+      || boundReqs.some((req) => String(req.obligationId) === String(ev.obligationId))
+    ));
+    const freshPass = boundHard.find((ev) => (
+      ev.status === 'passed' && asRecord(ev.freshness).status === 'fresh'
+    ));
+    if (freshPass) {
+      return {
+        id,
+        statement,
+        status: 'verified' as const,
+        commandRef: typeof freshPass.commandRef === 'string' ? freshPass.commandRef : null,
+        evidenceDigest: typeof freshPass.evidenceDigest === 'string' ? freshPass.evidenceDigest : null,
+        observed: 'passed',
+      };
+    }
+    const failed = boundHard.find((ev) => ev.status === 'failed');
+    if (failed) {
+      return {
+        id,
+        statement,
+        status: 'failed' as const,
+        commandRef: typeof failed.commandRef === 'string' ? failed.commandRef : null,
+        evidenceDigest: typeof failed.evidenceDigest === 'string' ? failed.evidenceDigest : null,
+        observed: 'failed',
+      };
+    }
+    return {
+      id,
+      statement,
+      status: 'unverified' as const,
+      commandRef: null,
+      evidenceDigest: null,
+      observed: 'unverified',
+    };
+  });
+};
+
+const buildFixContextFromReport = ({
+  attemptNumber,
+  reportResult,
+  requirements,
+}: {
+  attemptNumber: number;
+  reportResult: UnknownRecord;
+  requirements: readonly PlanRequirementOutcome[];
+}): PlanFixContext => {
+  const failures = asRecords(reportResult.failures);
+  const executed = asRecords(reportResult.executed);
+  const verificationOutputs = failures.map((failure) => {
+    const matchedExec = executed.find((entry) => String(entry.obligationId) === String(failure.obligationId));
+    return {
+      obligationId: String(failure.obligationId || 'verification'),
+      commandRef: typeof failure.commandRef === 'string'
+        ? failure.commandRef
+        : (typeof failure.command === 'string' ? failure.command : null),
+      exitCode: typeof failure.exitCode === 'number'
+        ? failure.exitCode
+        : (typeof matchedExec?.exitCode === 'number' ? matchedExec.exitCode : null),
+      errorSummary: typeof failure.errorSummary === 'string' ? failure.errorSummary : null,
+      outputExcerpt: typeof matchedExec?.outputExcerpt === 'string' ? matchedExec.outputExcerpt : null,
+    };
+  });
+  const unmetRequirements = requirements
+    .filter((req) => req.status !== 'verified')
+    .map((req) => ({
+      id: req.id,
+      statement: req.statement,
+      expected: req.statement,
+      observed: req.observed,
+    }));
+  const failureSummary = verificationOutputs
+    .map((entry) => entry.errorSummary || `${entry.obligationId} failed`)
+    .filter(Boolean)
+    .join('; ') || String(reportResult.errorSummary || reportResult.status || 'verification failed');
+  return {
+    attemptNumber,
+    unmetRequirements,
+    failureSummary,
+    verificationOutputs,
+  };
+};
+
 export async function runKernelPlanSession({
   controlPlane,
   projectRoot,
@@ -221,76 +348,30 @@ export async function runKernelPlanSession({
   locatorCandidateRunIds = [],
   model: explicitModel = null,
   effort: explicitEffort = null,
+  maxTurns = DEFAULT_MAX_TURNS,
   turnTimeoutMs = 600_000,
   transportOptions = undefined,
+  taskContractOverride = undefined,
   verifyWriterExclusion = undefined,
 }: RunKernelPlanInput): Promise<RunKernelPlanResult> {
   const intake = parsePlanToTaskContract(planText);
+  const effectiveContract: PlanTaskContractInput = taskContractOverride
+    ? { ...intake.taskContract, ...taskContractOverride }
+    : intake.taskContract;
   const ownerRoot = await realpath(projectRoot);
   const runtimeRoot = await realpath(runtimeHome);
+  const turnLimit = Number.isInteger(maxTurns) && maxTurns > 0 ? maxTurns : DEFAULT_MAX_TURNS;
 
-  const { runId, directive } = await bootstrapPlanRun({
+  const { runId, directive: initialDirective } = await bootstrapPlanRun({
     controlPlane,
     intake,
+    taskContract: effectiveContract,
     explicitRunId,
     envRunId,
     invocationIntent,
     locatorUnresolved,
     locatorCandidateRunIds,
   });
-
-  const action = asRecord(directive.action);
-  if (action.type === 'done') {
-    return {
-      schemaVersion: 1,
-      mode: 'plan-host',
-      runId,
-      status: 'completed',
-      failureCode: null,
-      objective: intake.objective,
-      acceptance: intake.acceptance,
-      threadId: null,
-      turns: [],
-      changedPaths: [],
-      report: null,
-      next: directive,
-    };
-  }
-  if (action.type !== 'implement' && action.type !== 'fix') {
-    return {
-      schemaVersion: 1,
-      mode: 'plan-host',
-      runId,
-      status: 'blocked',
-      failureCode: String(directive.blockedReason || action.reason || 'plan_action_not_executable'),
-      objective: intake.objective,
-      acceptance: intake.acceptance,
-      threadId: null,
-      turns: [],
-      changedPaths: [],
-      report: null,
-      next: directive,
-    };
-  }
-
-  const run = await controlPlane.getRun(runId);
-  const currentStep = controlPlane.getCurrentStep(runId);
-  if (!run?.workspaceId || !currentStep?.stepId) {
-    return {
-      schemaVersion: 1,
-      mode: 'plan-host',
-      runId,
-      status: 'blocked',
-      failureCode: 'plan_run_step_unavailable',
-      objective: intake.objective,
-      acceptance: intake.acceptance,
-      threadId: null,
-      turns: [],
-      changedPaths: [],
-      report: null,
-      next: directive,
-    };
-  }
 
   const { model, effort } = resolvePlanModelAndEffort({
     controlPlane,
@@ -299,245 +380,404 @@ export async function runKernelPlanSession({
     explicitEffort,
   });
 
-  const attempt = controlPlane.beginAttempt(runId, {
-    stepId: currentStep.stepId,
-    provenanceKind: 'owner-session',
-    expectedContractRevision: run.contractRevision,
-    planRevision: run.planRevision,
-    mutationRevision: run.mutationRevision,
-  });
-  if (!attempt?.attemptId) {
-    return {
-      schemaVersion: 1,
-      mode: 'plan-host',
-      runId,
-      status: 'blocked',
-      failureCode: 'plan_attempt_unavailable',
-      objective: intake.objective,
-      acceptance: intake.acceptance,
-      threadId: null,
-      turns: [],
-      changedPaths: [],
-      report: null,
-      next: directive,
-    };
-  }
-
-  const capsuleId = typeof asRecord(directive.executionCapsule).capsuleId === 'string'
-    ? String(asRecord(directive.executionCapsule).capsuleId)
-    : (typeof attempt.capsuleId === 'string' ? attempt.capsuleId : null);
-
-  const reservationRoot = path.join(runtimeRoot, 'host-writer-reservations', runId, attempt.attemptId);
-  await mkdir(reservationRoot, { recursive: true, mode: 0o700 });
-
-  const commandEvents: NativeExecutionObservation[] = [];
-  const transport = await createCodexAppServerTransport({
-    ...transportOptions,
-    cwd: ownerRoot,
-    detachedProcessGroup: true,
-  });
-  const processInfo = transport.processInfo();
-  let turnResult: CodexAppServerTurnResult;
-  let appServerExited = false;
-  try {
-    turnResult = await transport.runTurn({
-      cwd: ownerRoot,
-      prompt: buildPlanInitialPrompt({
-        planText: intake.rawPlan,
-        acceptance: intake.acceptance,
-        constraints: intake.constraints,
-        nonGoals: intake.nonGoals,
-      }),
-      developerInstructions: buildPlanDeveloperInstructions(),
-      model,
-      effort,
-      timeoutMs: turnTimeoutMs,
-      outputSchema: CODEX_PLAN_WORKER_OUTPUT_SCHEMA,
-      executionOwner: {
-        runId,
-        stepId: currentStep.stepId,
-        attemptId: attempt.attemptId,
-        workspaceId: run.workspaceId,
-      },
-      onNativeExecution: (observation) => {
-        commandEvents.push(observation);
-      },
-      writableWorker: { reservationRoot },
-      ephemeral: false,
-    });
-  } finally {
-    const closeResult = await transport.close().catch(() => ({ appServerExited: false }));
-    appServerExited = closeResult.appServerExited;
-  }
-
-  const parsedOutput = parsePlanWorkerOutput(turnResult.finalMessage);
-  const turnRecord: PlanRunnerTurnRecord = {
-    attemptNumber: 1,
-    stepId: currentStep.stepId,
-    attemptId: attempt.attemptId,
-    capsuleId,
-    threadId: turnResult.threadId || null,
-    turnId: turnResult.turnId || null,
-    resumedThread: false,
-    turnStatus: turnResult.turnStatus,
-    workerOutput: parsedOutput.ok ? parsedOutput.output : null,
-    workerOutputFailureCode: parsedOutput.ok ? null : parsedOutput.failureCode,
-    changedPaths: [],
-    commandEventCount: commandEvents.length,
-    processInfo,
-    appServerExited,
-    writerExclusion: null,
-    reportStatus: null,
-    reportSettledCount: 0,
-  };
-
-  if (turnResult.turnStatus !== 'completed') {
-    return {
-      schemaVersion: 1,
-      mode: 'plan-host',
-      runId,
-      status: 'blocked',
-      failureCode: `plan_turn_${turnResult.turnStatus}`,
-      objective: intake.objective,
-      acceptance: intake.acceptance,
-      threadId: turnRecord.threadId,
-      turns: [turnRecord],
-      changedPaths: [],
-      report: null,
-      next: directive,
-    };
-  }
-
-  if (!parsedOutput.ok) {
-    return {
-      schemaVersion: 1,
-      mode: 'plan-host',
-      runId,
-      status: 'blocked',
-      failureCode: parsedOutput.failureCode,
-      objective: intake.objective,
-      acceptance: intake.acceptance,
-      threadId: turnRecord.threadId,
-      turns: [turnRecord],
-      changedPaths: [],
-      report: null,
-      next: directive,
-    };
-  }
-
-  if (parsedOutput.output.status === 'blocked') {
-    return {
-      schemaVersion: 1,
-      mode: 'plan-host',
-      runId,
-      status: 'blocked',
-      failureCode: parsedOutput.output.blocker || 'worker_reported_blocked',
-      objective: intake.objective,
-      acceptance: intake.acceptance,
-      threadId: turnRecord.threadId,
-      turns: [turnRecord],
-      changedPaths: [],
-      report: null,
-      next: directive,
-    };
-  }
-
-  // Verify OS-level Writer exclusion BEFORE observing the workspace or
-  // entering Kernel verification/settlement.
-  const exclusion = verifyWriterExclusion
-    ? await verifyWriterExclusion(processInfo)
-    : await verifyWriterGroupExited(processInfo);
-  turnRecord.writerExclusion = exclusion;
-  if (!exclusion.verified) {
-    return {
-      schemaVersion: 1,
-      mode: 'plan-host',
-      runId,
-      status: 'blocked',
-      failureCode: exclusion.reason || 'writer_exclusion_unconfirmed',
-      objective: intake.objective,
-      acceptance: intake.acceptance,
-      threadId: turnRecord.threadId,
-      turns: [turnRecord],
-      changedPaths: [],
-      report: null,
-      next: directive,
-    };
-  }
-
-  const preReportObs = observeWorkspaceIdentity({ projectRoot: ownerRoot });
-  const observedChangedPaths = Array.isArray(preReportObs.changedPaths)
-    ? [...preReportObs.changedPaths].sort()
-    : [];
-  turnRecord.changedPaths = observedChangedPaths;
-
-  // Host attaches canonical Step/Attempt/Capsule attribution and omits
-  // changedPaths so Kernel derives the authoritative Git change set.
+  const turns: PlanRunnerTurnRecord[] = [];
   const settledAttempts = new Set<string>();
-  let reportResult: UnknownRecord = {};
-  if (!settledAttempts.has(attempt.attemptId)) {
-    settledAttempts.add(attempt.attemptId);
-    reportResult = asRecord(await controlPlane.report(runId, {
-      summary: parsedOutput.output.summary,
-      stepId: currentStep.stepId,
-      attemptId: attempt.attemptId,
-      ...(capsuleId ? { capsuleId } : {}),
-      planRevision: run.planRevision,
-    }));
-    turnRecord.reportSettledCount += 1;
-    turnRecord.reportStatus = typeof reportResult.status === 'string' ? reportResult.status : null;
-  }
+  let directive = initialDirective;
+  let activeThreadId: string | null = null;
+  let activeStepIdForThread: string | null = null;
+  let fixContext: PlanFixContext | null = null;
+  let latestChangedPaths: string[] = [];
+  let latestReport: UnknownRecord | null = null;
 
-  const postReportObs = observeWorkspaceIdentity({ projectRoot: ownerRoot });
-  const reportNext = asRecord(reportResult.next);
-  const reportNextAction = asRecord(reportNext.action);
-  const executedEntries = Array.isArray(reportResult.executed)
-    ? reportResult.executed.map(asRecord)
-    : [];
-  const driftedDuringVerification = postReportObs.identity !== preReportObs.identity
-    || executedEntries.some((entry) => entry.workspaceMutatedByProof === true);
+  for (let attemptNumber = 1; attemptNumber <= turnLimit; attemptNumber += 1) {
+    const action = asRecord(directive.action);
+    if (action.type === 'done') {
+      const requirements = await buildRequirementOutcomes(controlPlane, runId);
+      return {
+        schemaVersion: 1,
+        mode: 'plan-host',
+        runId,
+        status: 'completed',
+        failureCode: null,
+        objective: intake.objective,
+        acceptance: intake.acceptance,
+        requirements,
+        threadId: activeThreadId,
+        turns,
+        changedPaths: latestChangedPaths,
+        report: latestReport,
+        next: directive,
+      };
+    }
 
-  if (driftedDuringVerification) {
+    if (action.type !== 'implement' && action.type !== 'fix') {
+      const requirements = await buildRequirementOutcomes(controlPlane, runId);
+      return {
+        schemaVersion: 1,
+        mode: 'plan-host',
+        runId,
+        status: 'blocked',
+        failureCode: String(directive.blockedReason || action.reason || 'plan_action_not_executable'),
+        objective: intake.objective,
+        acceptance: intake.acceptance,
+        requirements,
+        threadId: activeThreadId,
+        turns,
+        changedPaths: latestChangedPaths,
+        report: latestReport,
+        next: directive,
+      };
+    }
+
+    const run = await controlPlane.getRun(runId);
+    const currentStep = controlPlane.getCurrentStep(runId);
+    if (!run?.workspaceId || (!currentStep?.stepId && action.type !== 'fix')) {
+      const requirements = await buildRequirementOutcomes(controlPlane, runId);
+      return {
+        schemaVersion: 1,
+        mode: 'plan-host',
+        runId,
+        status: 'blocked',
+        failureCode: 'plan_run_step_unavailable',
+        objective: intake.objective,
+        acceptance: intake.acceptance,
+        requirements,
+        threadId: activeThreadId,
+        turns,
+        changedPaths: latestChangedPaths,
+        report: latestReport,
+        next: directive,
+      };
+    }
+
+    if (attemptNumber > 1 && currentStep?.stepId && controlPlane.detectStepStagnation(runId, { stepId: currentStep.stepId }).stagnant) {
+      const requirements = await buildRequirementOutcomes(controlPlane, runId);
+      return {
+        schemaVersion: 1,
+        mode: 'plan-host',
+        runId,
+        status: 'blocked',
+        failureCode: 'plan_step_stagnant',
+        objective: intake.objective,
+        acceptance: intake.acceptance,
+        requirements,
+        threadId: activeThreadId,
+        turns,
+        changedPaths: latestChangedPaths,
+        report: latestReport,
+        next: directive,
+      };
+    }
+
+    const attempt = currentStep?.stepId
+      ? controlPlane.beginAttempt(runId, {
+          stepId: currentStep.stepId,
+          provenanceKind: 'owner-session',
+          expectedContractRevision: run.contractRevision,
+          planRevision: run.planRevision,
+          mutationRevision: run.mutationRevision,
+        })
+      : null;
+    if (currentStep?.stepId && !attempt?.attemptId) {
+      const requirements = await buildRequirementOutcomes(controlPlane, runId);
+      return {
+        schemaVersion: 1,
+        mode: 'plan-host',
+        runId,
+        status: 'blocked',
+        failureCode: 'plan_attempt_unavailable',
+        objective: intake.objective,
+        acceptance: intake.acceptance,
+        requirements,
+        threadId: activeThreadId,
+        turns,
+        changedPaths: latestChangedPaths,
+        report: latestReport,
+        next: directive,
+      };
+    }
+
+    const effectiveStepId: string = currentStep?.stepId || activeStepIdForThread || 'goal-fix';
+    const effectiveAttemptId = attempt?.attemptId || `goal-fix-attempt-${attemptNumber}`;
+    const capsuleId = typeof asRecord(directive.executionCapsule).capsuleId === 'string'
+      ? String(asRecord(directive.executionCapsule).capsuleId)
+      : (typeof attempt?.capsuleId === 'string' ? attempt.capsuleId : null);
+
+    const reservationRoot = path.join(runtimeRoot, 'host-writer-reservations', runId, effectiveAttemptId);
+    await mkdir(reservationRoot, { recursive: true, mode: 0o700 });
+
+    const shouldResumeSameThread = Boolean(
+      activeThreadId && fixContext && (activeStepIdForThread === effectiveStepId || !currentStep?.stepId),
+    );
+    const prompt = shouldResumeSameThread && fixContext
+      ? buildPlanFixPrompt(fixContext)
+      : buildPlanInitialPrompt({
+          planText: intake.rawPlan,
+          acceptance: intake.acceptance,
+          constraints: intake.constraints,
+          nonGoals: intake.nonGoals,
+        });
+
+    const commandEvents: NativeExecutionObservation[] = [];
+    const transport = await createCodexAppServerTransport({
+      ...transportOptions,
+      cwd: ownerRoot,
+      detachedProcessGroup: true,
+    });
+    const processInfo = transport.processInfo();
+    let turnResult: CodexAppServerTurnResult;
+    let appServerExited = false;
+    try {
+      turnResult = await transport.runTurn({
+        cwd: ownerRoot,
+        prompt,
+        developerInstructions: buildPlanDeveloperInstructions(),
+        model,
+        effort,
+        timeoutMs: turnTimeoutMs,
+        outputSchema: CODEX_PLAN_WORKER_OUTPUT_SCHEMA,
+        executionOwner: {
+          runId,
+          stepId: effectiveStepId,
+          attemptId: effectiveAttemptId,
+          workspaceId: run.workspaceId,
+        },
+        onNativeExecution: (observation) => {
+          commandEvents.push(observation);
+        },
+        writableWorker: { reservationRoot },
+        ephemeral: false,
+        ...(shouldResumeSameThread && activeThreadId ? { resumeThreadId: activeThreadId } : {}),
+      });
+    } finally {
+      const closeResult = await transport.close().catch(() => ({ appServerExited: false }));
+      appServerExited = closeResult.appServerExited;
+    }
+
+    if (turnResult.threadId) {
+      activeThreadId = turnResult.threadId;
+      activeStepIdForThread = effectiveStepId;
+    }
+
+    const parsedOutput = parsePlanWorkerOutput(turnResult.finalMessage);
+    const turnRecord: PlanRunnerTurnRecord = {
+      attemptNumber,
+      stepId: effectiveStepId,
+      attemptId: effectiveAttemptId,
+      capsuleId,
+      threadId: turnResult.threadId || activeThreadId,
+      turnId: turnResult.turnId || null,
+      resumedThread: shouldResumeSameThread,
+      turnStatus: turnResult.turnStatus,
+      workerOutput: parsedOutput.ok ? parsedOutput.output : null,
+      workerOutputFailureCode: parsedOutput.ok ? null : parsedOutput.failureCode,
+      changedPaths: [],
+      commandEventCount: commandEvents.length,
+      processInfo,
+      appServerExited,
+      writerExclusion: null,
+      reportStatus: null,
+      reportSettledCount: 0,
+    };
+    turns.push(turnRecord);
+
+    if (turnResult.turnStatus !== 'completed') {
+      const requirements = await buildRequirementOutcomes(controlPlane, runId);
+      return {
+        schemaVersion: 1,
+        mode: 'plan-host',
+        runId,
+        status: 'blocked',
+        failureCode: `plan_turn_${turnResult.turnStatus}`,
+        objective: intake.objective,
+        acceptance: intake.acceptance,
+        requirements,
+        threadId: activeThreadId,
+        turns,
+        changedPaths: latestChangedPaths,
+        report: latestReport,
+        next: directive,
+      };
+    }
+
+    if (!parsedOutput.ok) {
+      const requirements = await buildRequirementOutcomes(controlPlane, runId);
+      return {
+        schemaVersion: 1,
+        mode: 'plan-host',
+        runId,
+        status: 'blocked',
+        failureCode: parsedOutput.failureCode,
+        objective: intake.objective,
+        acceptance: intake.acceptance,
+        requirements,
+        threadId: activeThreadId,
+        turns,
+        changedPaths: latestChangedPaths,
+        report: latestReport,
+        next: directive,
+      };
+    }
+
+    if (parsedOutput.output.status === 'blocked') {
+      const requirements = await buildRequirementOutcomes(controlPlane, runId);
+      return {
+        schemaVersion: 1,
+        mode: 'plan-host',
+        runId,
+        status: 'blocked',
+        failureCode: parsedOutput.output.blocker || 'worker_reported_blocked',
+        objective: intake.objective,
+        acceptance: intake.acceptance,
+        requirements,
+        threadId: activeThreadId,
+        turns,
+        changedPaths: latestChangedPaths,
+        report: latestReport,
+        next: directive,
+      };
+    }
+
+    const exclusion = verifyWriterExclusion
+      ? await verifyWriterExclusion(processInfo)
+      : await verifyWriterGroupExited(processInfo);
+    turnRecord.writerExclusion = exclusion;
+    if (!exclusion.verified) {
+      const requirements = await buildRequirementOutcomes(controlPlane, runId);
+      return {
+        schemaVersion: 1,
+        mode: 'plan-host',
+        runId,
+        status: 'blocked',
+        failureCode: exclusion.reason || 'writer_exclusion_unconfirmed',
+        objective: intake.objective,
+        acceptance: intake.acceptance,
+        requirements,
+        threadId: activeThreadId,
+        turns,
+        changedPaths: latestChangedPaths,
+        report: latestReport,
+        next: directive,
+      };
+    }
+
+    const preReportObs = observeWorkspaceIdentity({ projectRoot: ownerRoot });
+    const observedChangedPaths = Array.isArray(preReportObs.changedPaths)
+      ? [...preReportObs.changedPaths].sort()
+      : [];
+    turnRecord.changedPaths = observedChangedPaths;
+    latestChangedPaths = observedChangedPaths;
+
+    let reportResult: UnknownRecord = {};
+    if (!settledAttempts.has(effectiveAttemptId)) {
+      settledAttempts.add(effectiveAttemptId);
+      reportResult = asRecord(await controlPlane.report(runId, {
+        summary: parsedOutput.output.summary,
+        ...(currentStep?.stepId ? { stepId: currentStep.stepId } : {}),
+        ...(attempt?.attemptId ? { attemptId: attempt.attemptId } : {}),
+        ...(capsuleId ? { capsuleId } : {}),
+        planRevision: run.planRevision,
+      }));
+      turnRecord.reportSettledCount += 1;
+      turnRecord.reportStatus = typeof reportResult.status === 'string' ? reportResult.status : null;
+    }
+    latestReport = reportResult;
+
+    const postReportObs = observeWorkspaceIdentity({ projectRoot: ownerRoot });
+    const reportNext = asRecord(reportResult.next);
+    const reportNextAction = asRecord(reportNext.action);
+    const executedEntries = asRecords(reportResult.executed);
+    const driftedDuringVerification = postReportObs.identity !== preReportObs.identity
+      || executedEntries.some((entry) => entry.workspaceMutatedByProof === true);
+
+    if (driftedDuringVerification) {
+      const requirements = await buildRequirementOutcomes(controlPlane, runId);
+      return {
+        schemaVersion: 1,
+        mode: 'plan-host',
+        runId,
+        status: 'blocked',
+        failureCode: 'workspace_drifted_during_verification',
+        objective: intake.objective,
+        acceptance: intake.acceptance,
+        requirements,
+        threadId: activeThreadId,
+        turns,
+        changedPaths: latestChangedPaths,
+        report: reportResult,
+        next: reportNext,
+      };
+    }
+
+    const requirements = await buildRequirementOutcomes(controlPlane, runId);
+    if (reportResult.status === 'completed' || reportNextAction.type === 'done') {
+      return {
+        schemaVersion: 1,
+        mode: 'plan-host',
+        runId,
+        status: 'completed',
+        failureCode: null,
+        objective: intake.objective,
+        acceptance: intake.acceptance,
+        requirements,
+        threadId: activeThreadId,
+        turns,
+        changedPaths: latestChangedPaths,
+        report: reportResult,
+        next: reportNext,
+      };
+    }
+
+    if (reportNextAction.type === 'fix' || reportResult.status === 'evidence-failed') {
+      fixContext = buildFixContextFromReport({
+        attemptNumber,
+        reportResult,
+        requirements,
+      });
+      directive = reportNext;
+      continue;
+    }
+
+    if (reportNextAction.type === 'implement') {
+      // Advancing to a new work-loop unit starts a fresh thread.
+      activeThreadId = null;
+      activeStepIdForThread = null;
+      fixContext = null;
+      directive = reportNext;
+      continue;
+    }
+
     return {
       schemaVersion: 1,
       mode: 'plan-host',
       runId,
       status: 'blocked',
-      failureCode: 'workspace_drifted_during_verification',
+      failureCode: String(reportResult.blockedReason || reportResult.errorCode || reportResult.status || 'plan_report_unsettled'),
       objective: intake.objective,
       acceptance: intake.acceptance,
-      threadId: turnRecord.threadId,
-      turns: [turnRecord],
-      changedPaths: observedChangedPaths,
+      requirements,
+      threadId: activeThreadId,
+      turns,
+      changedPaths: latestChangedPaths,
       report: reportResult,
       next: reportNext,
     };
   }
 
-  const finalStatus: RunKernelPlanResult['status'] = (
-    reportResult.status === 'completed' || reportNextAction.type === 'done'
-  )
-    ? 'completed'
-    : reportResult.status === 'evidence-failed'
-      ? 'evidence-failed'
-      : reportResult.status === 'in-progress'
-        ? 'in-progress'
-        : 'blocked';
-
+  const requirements = await buildRequirementOutcomes(controlPlane, runId);
   return {
     schemaVersion: 1,
     mode: 'plan-host',
     runId,
-    status: finalStatus,
-    failureCode: finalStatus === 'completed'
-      ? null
-      : String(reportResult.blockedReason || reportResult.errorCode || reportResult.status || 'plan_report_unsettled'),
+    status: 'blocked',
+    failureCode: 'plan_max_turns_exhausted',
     objective: intake.objective,
     acceptance: intake.acceptance,
-    threadId: turnRecord.threadId,
-    turns: [turnRecord],
-    changedPaths: observedChangedPaths,
-    report: reportResult,
-    next: reportNext,
+    requirements,
+    threadId: activeThreadId,
+    turns,
+    changedPaths: latestChangedPaths,
+    report: latestReport,
+    next: directive,
   };
 }
