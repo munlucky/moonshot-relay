@@ -24,11 +24,18 @@ import {
   buildPlanDeveloperInstructions,
   buildPlanFixPrompt,
   buildPlanInitialPrompt,
+  buildPlanSequentialStepPrompt,
   parsePlanToTaskContract,
   type PlanFixContext,
   type PlanIntakeResult,
+  type PlanSequentialHandoff,
   type PlanTaskContractInput,
 } from './plan-intake.js';
+import {
+  runParallelPlanTracks,
+  type IntegrationResolutionRecord,
+  type ParallelTrackRecord,
+} from './plan-parallel-runner.js';
 import { observeWorkspaceIdentity } from './workspace/workspace-identity.js';
 import type { NativeExecutionObservation } from './adapter-dispatch.js';
 import {
@@ -95,6 +102,7 @@ export interface RunKernelPlanInput {
 export interface RunKernelPlanResult {
   schemaVersion: 1;
   mode: 'plan-host';
+  executionMode: 'single' | 'sequential' | 'parallel';
   runId: string;
   status: 'completed' | 'in-progress' | 'evidence-failed' | 'blocked' | 'failed';
   failureCode: string | null;
@@ -103,6 +111,8 @@ export interface RunKernelPlanResult {
   requirements: PlanRequirementOutcome[];
   threadId: string | null;
   turns: PlanRunnerTurnRecord[];
+  parallelTracks?: ParallelTrackRecord[];
+  integrationResolutions?: IntegrationResolutionRecord[];
   changedPaths: string[];
   report: UnknownRecord | null;
   next: UnknownRecord | null;
@@ -380,6 +390,64 @@ export async function runKernelPlanSession({
     explicitEffort,
   });
 
+  if (intake.executionMode === 'parallel') {
+    const initialAction = asRecord(initialDirective.action);
+    if (initialAction.type === 'done') {
+      const requirements = await buildRequirementOutcomes(controlPlane, runId);
+      return {
+        schemaVersion: 1,
+        mode: 'plan-host',
+        executionMode: 'parallel',
+        runId,
+        status: 'completed',
+        failureCode: null,
+        objective: intake.objective,
+        acceptance: intake.acceptance,
+        requirements,
+        threadId: null,
+        turns: [],
+        parallelTracks: [],
+        integrationResolutions: [],
+        changedPaths: [],
+        report: null,
+        next: initialDirective,
+      };
+    }
+    const parallelOutcome = await runParallelPlanTracks({
+      controlPlane,
+      runId,
+      projectRoot: ownerRoot,
+      runtimeHome: runtimeRoot,
+      intake,
+      directive: initialDirective,
+      model,
+      effort,
+      maxTurns: turnLimit,
+      turnTimeoutMs,
+      ...(transportOptions ? { transportOptions } : {}),
+      ...(verifyWriterExclusion ? { verifyWriterExclusion } : {}),
+    });
+    const requirements = await buildRequirementOutcomes(controlPlane, runId);
+    return {
+      schemaVersion: 1,
+      mode: 'plan-host',
+      executionMode: 'parallel',
+      runId,
+      status: parallelOutcome.status,
+      failureCode: parallelOutcome.failureCode,
+      objective: intake.objective,
+      acceptance: intake.acceptance,
+      requirements,
+      threadId: null,
+      turns: [],
+      parallelTracks: parallelOutcome.parallelTracks,
+      integrationResolutions: parallelOutcome.integrationResolutions,
+      changedPaths: parallelOutcome.changedPaths,
+      report: parallelOutcome.report,
+      next: parallelOutcome.next,
+    };
+  }
+
   const turns: PlanRunnerTurnRecord[] = [];
   const settledAttempts = new Set<string>();
   let directive = initialDirective;
@@ -389,6 +457,146 @@ export async function runKernelPlanSession({
   let latestChangedPaths: string[] = [];
   let latestReport: UnknownRecord | null = null;
 
+  // For explicit sequential plans, execute each non-final step in a fresh
+  // thread with a deterministic handoff before running the final step + Kernel settlement.
+  const sequentialHandoff: PlanSequentialHandoff = { completedSteps: [] };
+  if (intake.executionMode === 'sequential' && intake.units.length >= 2) {
+    const run = await controlPlane.getRun(runId);
+    const currentStep = controlPlane.getCurrentStep(runId);
+    if (!run?.workspaceId || !currentStep?.stepId) {
+      const requirements = await buildRequirementOutcomes(controlPlane, runId);
+      return {
+        schemaVersion: 1,
+        mode: 'plan-host',
+        executionMode: intake.executionMode,
+        runId,
+        status: 'blocked',
+        failureCode: 'plan_run_step_unavailable',
+        objective: intake.objective,
+        acceptance: intake.acceptance,
+        requirements,
+        threadId: null,
+        turns,
+        changedPaths: latestChangedPaths,
+        report: latestReport,
+        next: directive,
+      };
+    }
+
+    for (let stepIndex = 0; stepIndex < intake.units.length - 1; stepIndex += 1) {
+      const unit = intake.units[stepIndex]!;
+      const stepAttemptId = `${currentStep.stepId}-${unit.id}`;
+      const reservationRoot = path.join(runtimeRoot, 'host-writer-reservations', runId, stepAttemptId);
+      await mkdir(reservationRoot, { recursive: true, mode: 0o700 });
+
+      const commandEvents: NativeExecutionObservation[] = [];
+      const transport = await createCodexAppServerTransport({
+        ...transportOptions,
+        cwd: ownerRoot,
+        detachedProcessGroup: true,
+      });
+      const processInfo = transport.processInfo();
+      let turnResult: CodexAppServerTurnResult;
+      let appServerExited = false;
+      try {
+        turnResult = await transport.runTurn({
+          cwd: ownerRoot,
+          prompt: buildPlanSequentialStepPrompt({
+            planText: intake.rawPlan,
+            stepIndex,
+            totalSteps: intake.units.length,
+            stepTitle: unit.title,
+            acceptance: intake.acceptance,
+            constraints: intake.constraints,
+            nonGoals: intake.nonGoals,
+            handoff: sequentialHandoff,
+          }),
+          developerInstructions: buildPlanDeveloperInstructions(),
+          model,
+          effort,
+          timeoutMs: turnTimeoutMs,
+          outputSchema: CODEX_PLAN_WORKER_OUTPUT_SCHEMA,
+          executionOwner: {
+            runId,
+            stepId: unit.id,
+            attemptId: stepAttemptId,
+            workspaceId: run.workspaceId,
+          },
+          onNativeExecution: (observation) => {
+            commandEvents.push(observation);
+          },
+          writableWorker: { reservationRoot },
+          ephemeral: false,
+        });
+      } finally {
+        const closeResult = await transport.close().catch(() => ({ appServerExited: false }));
+        appServerExited = closeResult.appServerExited;
+      }
+
+      const parsedOutput = parsePlanWorkerOutput(turnResult.finalMessage);
+      const exclusion = (turnResult.turnStatus === 'completed' && parsedOutput.ok && parsedOutput.output.status === 'ready')
+        ? (verifyWriterExclusion ? await verifyWriterExclusion(processInfo) : await verifyWriterGroupExited(processInfo))
+        : null;
+      const obs = observeWorkspaceIdentity({ projectRoot: ownerRoot });
+      const stepChangedPaths = Array.isArray(obs.changedPaths) ? [...obs.changedPaths].sort() : [];
+      latestChangedPaths = stepChangedPaths;
+
+      const stepRecord: PlanRunnerTurnRecord = {
+        attemptNumber: turns.length + 1,
+        stepId: unit.id,
+        attemptId: stepAttemptId,
+        capsuleId: null,
+        threadId: turnResult.threadId || null,
+        turnId: turnResult.turnId || null,
+        resumedThread: false,
+        turnStatus: turnResult.turnStatus,
+        workerOutput: parsedOutput.ok ? parsedOutput.output : null,
+        workerOutputFailureCode: parsedOutput.ok ? null : parsedOutput.failureCode,
+        changedPaths: stepChangedPaths,
+        commandEventCount: commandEvents.length,
+        processInfo,
+        appServerExited,
+        writerExclusion: exclusion,
+        reportStatus: null,
+        reportSettledCount: 0,
+      };
+      turns.push(stepRecord);
+
+      if (turnResult.turnStatus !== 'completed' || !parsedOutput.ok || parsedOutput.output.status === 'blocked' || !exclusion?.verified) {
+        const requirements = await buildRequirementOutcomes(controlPlane, runId);
+        return {
+          schemaVersion: 1,
+          mode: 'plan-host',
+          executionMode: intake.executionMode,
+          runId,
+          status: 'blocked',
+          failureCode: turnResult.turnStatus !== 'completed'
+            ? `plan_turn_${turnResult.turnStatus}`
+            : !parsedOutput.ok
+              ? parsedOutput.failureCode
+              : parsedOutput.output.status === 'blocked'
+                ? (parsedOutput.output.blocker || 'worker_reported_blocked')
+                : (exclusion?.reason || 'writer_exclusion_unconfirmed'),
+          objective: intake.objective,
+          acceptance: intake.acceptance,
+          requirements,
+          threadId: stepRecord.threadId,
+          turns,
+          changedPaths: latestChangedPaths,
+          report: latestReport,
+          next: directive,
+        };
+      }
+
+      sequentialHandoff.completedSteps.push({
+        stepId: unit.id,
+        title: unit.title,
+        summary: parsedOutput.output.summary,
+        changedPaths: stepChangedPaths,
+      });
+    }
+  }
+
   for (let attemptNumber = 1; attemptNumber <= turnLimit; attemptNumber += 1) {
     const action = asRecord(directive.action);
     if (action.type === 'done') {
@@ -396,6 +604,7 @@ export async function runKernelPlanSession({
       return {
         schemaVersion: 1,
         mode: 'plan-host',
+    executionMode: intake.executionMode,
         runId,
         status: 'completed',
         failureCode: null,
@@ -415,6 +624,7 @@ export async function runKernelPlanSession({
       return {
         schemaVersion: 1,
         mode: 'plan-host',
+    executionMode: intake.executionMode,
         runId,
         status: 'blocked',
         failureCode: String(directive.blockedReason || action.reason || 'plan_action_not_executable'),
@@ -436,6 +646,7 @@ export async function runKernelPlanSession({
       return {
         schemaVersion: 1,
         mode: 'plan-host',
+    executionMode: intake.executionMode,
         runId,
         status: 'blocked',
         failureCode: 'plan_run_step_unavailable',
@@ -455,6 +666,7 @@ export async function runKernelPlanSession({
       return {
         schemaVersion: 1,
         mode: 'plan-host',
+    executionMode: intake.executionMode,
         runId,
         status: 'blocked',
         failureCode: 'plan_step_stagnant',
@@ -483,6 +695,7 @@ export async function runKernelPlanSession({
       return {
         schemaVersion: 1,
         mode: 'plan-host',
+    executionMode: intake.executionMode,
         runId,
         status: 'blocked',
         failureCode: 'plan_attempt_unavailable',
@@ -511,12 +724,23 @@ export async function runKernelPlanSession({
     );
     const prompt = shouldResumeSameThread && fixContext
       ? buildPlanFixPrompt(fixContext)
-      : buildPlanInitialPrompt({
-          planText: intake.rawPlan,
-          acceptance: intake.acceptance,
-          constraints: intake.constraints,
-          nonGoals: intake.nonGoals,
-        });
+      : intake.executionMode === 'sequential' && intake.units.length >= 2
+        ? buildPlanSequentialStepPrompt({
+            planText: intake.rawPlan,
+            stepIndex: intake.units.length - 1,
+            totalSteps: intake.units.length,
+            stepTitle: intake.units[intake.units.length - 1]!.title,
+            acceptance: intake.acceptance,
+            constraints: intake.constraints,
+            nonGoals: intake.nonGoals,
+            handoff: sequentialHandoff,
+          })
+        : buildPlanInitialPrompt({
+            planText: intake.rawPlan,
+            acceptance: intake.acceptance,
+            constraints: intake.constraints,
+            nonGoals: intake.nonGoals,
+          });
 
     const commandEvents: NativeExecutionObservation[] = [];
     const transport = await createCodexAppServerTransport({
@@ -586,6 +810,7 @@ export async function runKernelPlanSession({
       return {
         schemaVersion: 1,
         mode: 'plan-host',
+    executionMode: intake.executionMode,
         runId,
         status: 'blocked',
         failureCode: `plan_turn_${turnResult.turnStatus}`,
@@ -605,6 +830,7 @@ export async function runKernelPlanSession({
       return {
         schemaVersion: 1,
         mode: 'plan-host',
+    executionMode: intake.executionMode,
         runId,
         status: 'blocked',
         failureCode: parsedOutput.failureCode,
@@ -624,6 +850,7 @@ export async function runKernelPlanSession({
       return {
         schemaVersion: 1,
         mode: 'plan-host',
+    executionMode: intake.executionMode,
         runId,
         status: 'blocked',
         failureCode: parsedOutput.output.blocker || 'worker_reported_blocked',
@@ -647,6 +874,7 @@ export async function runKernelPlanSession({
       return {
         schemaVersion: 1,
         mode: 'plan-host',
+    executionMode: intake.executionMode,
         runId,
         status: 'blocked',
         failureCode: exclusion.reason || 'writer_exclusion_unconfirmed',
@@ -695,6 +923,7 @@ export async function runKernelPlanSession({
       return {
         schemaVersion: 1,
         mode: 'plan-host',
+    executionMode: intake.executionMode,
         runId,
         status: 'blocked',
         failureCode: 'workspace_drifted_during_verification',
@@ -714,6 +943,7 @@ export async function runKernelPlanSession({
       return {
         schemaVersion: 1,
         mode: 'plan-host',
+    executionMode: intake.executionMode,
         runId,
         status: 'completed',
         failureCode: null,
@@ -750,6 +980,7 @@ export async function runKernelPlanSession({
     return {
       schemaVersion: 1,
       mode: 'plan-host',
+    executionMode: intake.executionMode,
       runId,
       status: 'blocked',
       failureCode: String(reportResult.blockedReason || reportResult.errorCode || reportResult.status || 'plan_report_unsettled'),
@@ -768,6 +999,7 @@ export async function runKernelPlanSession({
   return {
     schemaVersion: 1,
     mode: 'plan-host',
+    executionMode: intake.executionMode,
     runId,
     status: 'blocked',
     failureCode: 'plan_max_turns_exhausted',

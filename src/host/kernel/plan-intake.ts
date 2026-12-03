@@ -1,6 +1,13 @@
 // Deterministic plan-to-contract intake for `kernel next --plan`.
 // Preserves user requirements verbatim without extra LLM planning calls or
-// upfront file-path guessing.
+// upfront file-path guessing. Recognizes explicit sequential steps or parallel
+// tracks only when declared in the plan text.
+
+export interface PlanStepUnit {
+  id: string;
+  title: string;
+  mode: 'sequential' | 'parallel';
+}
 
 export interface PlanTaskContractInput extends Record<string, unknown> {
   objective: string;
@@ -16,6 +23,8 @@ export interface PlanIntakeResult {
   acceptance: string[];
   constraints: string[];
   nonGoals: string[];
+  executionMode: 'single' | 'sequential' | 'parallel';
+  units: PlanStepUnit[];
   rawPlan: string;
   taskContract: PlanTaskContractInput;
 }
@@ -38,11 +47,37 @@ export interface PlanFixContext {
   }>;
 }
 
+export interface PlanSequentialHandoff {
+  completedSteps: Array<{
+    stepId: string;
+    title: string;
+    summary: string;
+    changedPaths: string[];
+  }>;
+}
+
+export interface PlanParallelWorkerSummary {
+  trackId: string;
+  title: string;
+  summary: string;
+  changedPaths: string[];
+}
+
+export interface PlanIntegrationFixContext {
+  conflictKind: 'git-conflict' | 'integration-test-failed';
+  workerSummaries: PlanParallelWorkerSummary[];
+  conflictFiles: string[];
+  conflictExcerpt: string;
+  verificationFailure: string | null;
+}
+
 const HEADING_RE = /^(#{1,6})\s+(.+?)\s*$/u;
 const LIST_ITEM_RE = /^(?:[-*+]|\d+[.)])\s+(.+?)\s*$/u;
 const ACCEPTANCE_HEADING_RE = /^(?:acceptance(?:\s+criteria)?|requirements?|인수\s*조건|요구\s*사항|완료\s*조건|확인\s*기준)/iu;
 const CONSTRAINT_HEADING_RE = /^(?:constraints?|environment|verification\s+environment|제약(?:\s*사항)?|검증\s*환경|주의\s*사항)/iu;
 const NON_GOAL_HEADING_RE = /^(?:non[- ]?goals?|out\s+of\s+scope|제외(?:\s*범위)?|비목표)/iu;
+const SEQUENTIAL_HEADING_RE = /^(?:steps?|phases?|work\s+steps?|작업\s*순서|순차(?:\s*작업|\s*단계)?|단계(?:\s*목록)?)/iu;
+const PARALLEL_HEADING_RE = /^(?:parallel(?:\s+tracks?|\s+tasks?|\s+work)?|병렬(?:\s*작업|\s*트랙)?)/iu;
 
 const stripBom = (text: string): string => text.replace(/^\uFEFF/u, '');
 
@@ -83,12 +118,14 @@ export const parsePlanToTaskContract = (
 
   const lines = rawPlan.split('\n');
   let titleObjective: string | null = null;
-  let currentSection: 'body' | 'acceptance' | 'constraints' | 'nonGoals' = 'body';
+  let currentSection: 'body' | 'acceptance' | 'constraints' | 'nonGoals' | 'sequential' | 'parallel' = 'body';
   const sectionAcceptance: string[] = [];
   const bodyBullets: string[] = [];
   const bodyProse: string[] = [];
   const constraints: string[] = [];
   const nonGoals: string[] = [];
+  const sequentialTitles: string[] = [];
+  const parallelTitles: string[] = [];
 
   for (const rawLine of lines) {
     const trimmed = rawLine.trim();
@@ -107,6 +144,10 @@ export const parsePlanToTaskContract = (
         currentSection = 'constraints';
       } else if (NON_GOAL_HEADING_RE.test(headingText)) {
         currentSection = 'nonGoals';
+      } else if (PARALLEL_HEADING_RE.test(headingText)) {
+        currentSection = 'parallel';
+      } else if (SEQUENTIAL_HEADING_RE.test(headingText)) {
+        currentSection = 'sequential';
       } else {
         currentSection = 'body';
       }
@@ -120,6 +161,8 @@ export const parsePlanToTaskContract = (
       if (currentSection === 'acceptance') sectionAcceptance.push(item);
       else if (currentSection === 'constraints') constraints.push(item);
       else if (currentSection === 'nonGoals') nonGoals.push(item);
+      else if (currentSection === 'sequential') sequentialTitles.push(item);
+      else if (currentSection === 'parallel') parallelTitles.push(item);
       else bodyBullets.push(item);
       continue;
     }
@@ -130,10 +173,27 @@ export const parsePlanToTaskContract = (
       constraints.push(cleanLine(trimmed));
     } else if (currentSection === 'nonGoals') {
       nonGoals.push(cleanLine(trimmed));
+    } else if (currentSection === 'sequential') {
+      sequentialTitles.push(cleanLine(trimmed));
+    } else if (currentSection === 'parallel') {
+      parallelTitles.push(cleanLine(trimmed));
     } else {
       bodyProse.push(trimmed);
     }
   }
+
+  const normalizedSequential = uniqueNonEmpty(sequentialTitles);
+  const normalizedParallel = uniqueNonEmpty(parallelTitles);
+  const executionMode: PlanIntakeResult['executionMode'] = normalizedParallel.length >= 2
+    ? 'parallel'
+    : normalizedSequential.length >= 2
+      ? 'sequential'
+      : 'single';
+  const units: PlanStepUnit[] = executionMode === 'parallel'
+    ? normalizedParallel.map((title, index) => ({ id: `parallel-${index + 1}`, title, mode: 'parallel' }))
+    : executionMode === 'sequential'
+      ? normalizedSequential.map((title, index) => ({ id: `seq-${index + 1}`, title, mode: 'sequential' }))
+      : [];
 
   const objective = titleObjective || cleanLine(bodyProse[0] || rawPlan);
   const acceptance = uniqueNonEmpty(
@@ -141,7 +201,9 @@ export const parsePlanToTaskContract = (
       ? sectionAcceptance
       : bodyBullets.length > 0
         ? bodyBullets
-        : splitSentences(bodyProse.length > 0 ? bodyProse.join('\n') : rawPlan),
+        : units.length > 0
+          ? units.map((unit) => unit.title)
+          : splitSentences(bodyProse.length > 0 ? bodyProse.join('\n') : rawPlan),
   );
   const normalizedConstraints = uniqueNonEmpty(constraints);
   const normalizedNonGoals = uniqueNonEmpty(nonGoals);
@@ -160,6 +222,8 @@ export const parsePlanToTaskContract = (
     acceptance: acceptance.length > 0 ? acceptance : [objective],
     constraints: normalizedConstraints,
     nonGoals: normalizedNonGoals,
+    executionMode,
+    units,
     rawPlan,
     taskContract,
   };
@@ -213,6 +277,154 @@ export const buildPlanInitialPrompt = ({
     'Implement the plan and add or run tests that prove the required user behaviors directly (including end-to-end behavior where applicable).',
   );
   return sections.join('\n');
+};
+
+export const buildPlanSequentialStepPrompt = ({
+  planText,
+  stepIndex,
+  totalSteps,
+  stepTitle,
+  acceptance,
+  constraints,
+  nonGoals,
+  handoff,
+}: {
+  planText: string;
+  stepIndex: number;
+  totalSteps: number;
+  stepTitle: string;
+  acceptance: readonly string[];
+  constraints?: readonly string[];
+  nonGoals?: readonly string[];
+  handoff?: PlanSequentialHandoff | null;
+}): string => {
+  const sections = [
+    `# Sequential Work Step ${stepIndex + 1} of ${totalSteps}`,
+    `Current focus: ${stepTitle}`,
+    '',
+    '## Overall Task Plan',
+    planText.trim(),
+  ];
+  if (handoff && handoff.completedSteps.length > 0) {
+    sections.push('', '## Previous Step Handoff');
+    for (const prev of handoff.completedSteps) {
+      sections.push(`- ${prev.stepId} (${prev.title}): ${prev.summary}`);
+      if (prev.changedPaths.length > 0) {
+        sections.push(`  Changed files: ${prev.changedPaths.join(', ')}`);
+      }
+    }
+  }
+  if (acceptance.length > 0) {
+    sections.push(
+      '',
+      '## Overall Required User Behaviors',
+      ...acceptance.map((item, index) => `${index + 1}. ${item}`),
+    );
+  }
+  if (constraints && constraints.length > 0) {
+    sections.push('', '## Constraints', ...constraints.map((item) => `- ${item}`));
+  }
+  if (nonGoals && nonGoals.length > 0) {
+    sections.push('', '## Non-Goals', ...nonGoals.map((item) => `- ${item}`));
+  }
+  sections.push(
+    '',
+    'Complete the current sequential step, verify your changes locally, and respond with the 3-field status JSON.',
+  );
+  return sections.join('\n');
+};
+
+export const buildPlanParallelWorkerPrompt = ({
+  planText,
+  trackIndex,
+  totalTracks,
+  trackTitle,
+  acceptance,
+  constraints,
+  nonGoals,
+}: {
+  planText: string;
+  trackIndex: number;
+  totalTracks: number;
+  trackTitle: string;
+  acceptance: readonly string[];
+  constraints?: readonly string[];
+  nonGoals?: readonly string[];
+}): string => {
+  const sections = [
+    `# Parallel Work Track ${trackIndex + 1} of ${totalTracks}`,
+    `Assigned track: ${trackTitle}`,
+    '',
+    '## Overall Task Plan',
+    planText.trim(),
+  ];
+  if (acceptance.length > 0) {
+    sections.push(
+      '',
+      '## Overall Required User Behaviors',
+      ...acceptance.map((item, index) => `${index + 1}. ${item}`),
+    );
+  }
+  if (constraints && constraints.length > 0) {
+    sections.push('', '## Constraints', ...constraints.map((item) => `- ${item}`));
+  }
+  if (nonGoals && nonGoals.length > 0) {
+    sections.push('', '## Non-Goals', ...nonGoals.map((item) => `- ${item}`));
+  }
+  sections.push(
+    '',
+    'Implement your assigned track cleanly in this isolated workspace, run relevant tests, and respond with the 3-field status JSON.',
+  );
+  return sections.join('\n');
+};
+
+export const buildPlanIntegrationFixPrompt = ({
+  planText,
+  acceptance,
+  context,
+}: {
+  planText: string;
+  acceptance: readonly string[];
+  context: PlanIntegrationFixContext;
+}): string => {
+  const heading = context.conflictKind === 'git-conflict'
+    ? '# Integration Merge Conflict Resolution'
+    : '# Integration Verification Failure Resolution';
+  const lines = [
+    heading,
+    'Multiple parallel work tracks were merged into this integration workspace. Both tracks\' changes are present here.',
+    '',
+    '## Overall Task Plan',
+    planText.trim(),
+    '',
+    '## Parallel Track Summaries',
+  ];
+  for (const worker of context.workerSummaries) {
+    lines.push(`- [${worker.trackId}] ${worker.title}: ${worker.summary}`);
+    if (worker.changedPaths.length > 0) {
+      lines.push(`  Changed files: ${worker.changedPaths.join(', ')}`);
+    }
+  }
+  if (context.conflictKind === 'git-conflict') {
+    lines.push('', '## Merge Conflicts to Resolve');
+    if (context.conflictFiles.length > 0) {
+      lines.push(`Conflicted files: ${context.conflictFiles.join(', ')}`);
+    }
+    if (context.conflictExcerpt) {
+      lines.push('```diff', context.conflictExcerpt.slice(0, 4000), '```');
+    }
+    lines.push('', 'Resolve every merge conflict preserving both tracks\' intended behavior, remove all conflict markers, verify tests pass, and respond with the 3-field status JSON.');
+  } else {
+    lines.push('', '## Integration Test Failure');
+    if (context.verificationFailure) {
+      lines.push(context.verificationFailure.slice(0, 4000));
+    }
+    lines.push('', 'Fix the integration incompatibility between the merged tracks so all required behaviors and tests pass, then respond with the 3-field status JSON.');
+  }
+  if (acceptance.length > 0) {
+    lines.push('', '## Required User Behaviors', ...acceptance.map((item, index) => `${index + 1}. ${item}`));
+  }
+  return lines.join('\n');
 };
 
 export const buildPlanFixPrompt = (fix: PlanFixContext): string => {

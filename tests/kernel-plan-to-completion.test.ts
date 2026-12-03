@@ -668,3 +668,268 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test('Stage 4 sequential: 2-step plan starts fresh thread with handoff at step boundary and settles via Kernel', async () => {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'kernel-plan-stage4-seq-')));
+  const projectRoot = path.join(root, 'repo');
+  const runtimeHome = path.join(root, 'runtime');
+  const planPath = path.join(root, 'plan.md');
+  const serverPath = path.join(root, 'seq-server.cjs');
+  const logPath = path.join(root, 'events.jsonl');
+  const env = cleanEnv();
+
+  const seqServer = String.raw`
+const fs = require('node:fs');
+const path = require('node:path');
+const readline = require('node:readline');
+
+const config = JSON.parse(process.argv[2]);
+const send = (message) => process.stdout.write(JSON.stringify(message) + '\n');
+
+readline.createInterface({ input: process.stdin }).on('line', (line) => {
+  const { id, method, params } = JSON.parse(line);
+  if (method === 'initialize') return send({ id, result: { userAgent: 'seq-fixture' } });
+  if (method === 'thread/start') {
+    const threadId = 'seq-thread-' + process.pid;
+    fs.appendFileSync(config.logPath, JSON.stringify({ event: 'thread/start', threadId }) + '\n');
+    return send({ id, result: { thread: { id: threadId }, model: params.model, reasoningEffort: 'medium' } });
+  }
+  if (method !== 'turn/start') return;
+
+  const promptText = String(params.input?.[0]?.text || '');
+  const isStep2 = /Sequential Work Step 2 of 2/.test(promptText);
+  const hasHandoff = /Previous Step Handoff/.test(promptText) && /store\.cjs/.test(promptText);
+  fs.appendFileSync(config.logPath, JSON.stringify({
+    event: 'turn/start',
+    threadId: params.threadId,
+    isStep2,
+    hasHandoff,
+  }) + '\n');
+
+  if (!isStep2) {
+    fs.writeFileSync(path.join(params.cwd, 'store.cjs'), 'module.exports = { value: "persisted" };\n', 'utf8');
+  } else {
+    fs.writeFileSync(path.join(params.cwd, 'cli.cjs'), 'const s = require("./store.cjs"); console.log(s.value);\n', 'utf8');
+  }
+
+  const turnId = (isStep2 ? 'seq2-' : 'seq1-') + Date.now();
+  send({ id, result: { turn: { id: turnId, status: 'inProgress' } } });
+  send({
+    method: 'item/completed',
+    params: {
+      threadId: params.threadId,
+      turnId,
+      item: {
+        type: 'agentMessage',
+        id: 'final-' + turnId,
+        phase: 'final_answer',
+        text: JSON.stringify({
+          status: 'ready',
+          summary: isStep2 ? 'Wired cli.cjs to store.cjs.' : 'Created store.cjs persistence module.',
+          blocker: null,
+        }),
+      },
+    },
+  });
+  send({ method: 'turn/completed', params: { threadId: params.threadId, turn: { id: turnId, status: 'completed' } } });
+});
+`;
+
+  try {
+    await mkdir(runtimeHome, { recursive: true });
+    await initGitRepo(projectRoot, {
+      'package.json': JSON.stringify({ name: 'seq-fixture', scripts: { test: 'node test.cjs' } }),
+      'test.cjs': 'const assert = require("node:assert/strict"); const { spawnSync } = require("node:child_process"); const out = spawnSync(process.execPath, ["cli.cjs"], { encoding: "utf8" }); assert.equal(out.status, 0); assert.equal(out.stdout.trim(), "persisted");\n',
+    });
+    await writeFile(serverPath, seqServer, 'utf8');
+    await writeFile(planPath, [
+      '# 2단계 순차 CLI 구현',
+      '',
+      '## 작업 순서',
+      '1. store.cjs 저장 모듈을 구현한다.',
+      '2. cli.cjs에서 store.cjs 값을 출력하도록 연결한다.',
+      '',
+      '## 인수 조건',
+      '- cli.cjs 실행 시 저장된 값이 출력된다.',
+    ].join('\n'), 'utf8');
+
+    const stdout: string[] = [];
+    const stderr: string[] = [];
+    const res = await kernelMain(
+      [
+        'next', '--plan', planPath,
+        '--project-root', projectRoot,
+        '--runtime-home', runtimeHome,
+        '--provider', 'codex',
+        '--session-id', 'codex:stage4-seq',
+        '--model', 'fixture-model',
+        '--effort', 'medium',
+        '--json',
+      ],
+      {
+        cwd: projectRoot,
+        env,
+        managedRuntimeHome: process.cwd(),
+        stdout: (v) => stdout.push(String(v)),
+        stderr: (v) => stderr.push(String(v)),
+        planTransportOptions: {
+          executable: process.execPath,
+          args: [serverPath, JSON.stringify({ logPath })],
+        },
+      },
+    );
+
+    const body = JSON.parse((stdout.length > 0 ? stdout : stderr).join('\n'));
+    assert.equal(res.exitCode, 0, JSON.stringify(body));
+    assert.equal(body.executionMode, 'sequential');
+    assert.equal(body.status, 'completed');
+    assert.equal(body.turns.length, 2);
+    assert.equal(body.turns[0].resumedThread, false);
+    assert.equal(body.turns[1].resumedThread, false);
+    assert.notEqual(body.turns[0].threadId, body.turns[1].threadId);
+
+    const events = (await readFile(logPath, 'utf8')).trim().split('\n').map((line) => JSON.parse(line));
+    const step2Turn = events.find((e) => e.event === 'turn/start' && e.isStep2 === true);
+    assert.ok(step2Turn);
+    assert.equal(step2Turn.hasHandoff, true);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('Stage 4 parallel: resolves both Git text merge conflict and post-merge integration test failure in integration workspace', async () => {
+  const parallelServer = String.raw`
+const fs = require('node:fs');
+const path = require('node:path');
+const readline = require('node:readline');
+
+const config = JSON.parse(process.argv[2]);
+const send = (message) => process.stdout.write(JSON.stringify(message) + '\n');
+
+readline.createInterface({ input: process.stdin }).on('line', (line) => {
+  const { id, method, params } = JSON.parse(line);
+  if (method === 'initialize') return send({ id, result: { userAgent: 'parallel-fixture' } });
+  if (method === 'thread/start') {
+    return send({ id, result: { thread: { id: 'par-thread-' + process.pid }, model: params.model, reasoningEffort: 'medium' } });
+  }
+  if (method === 'thread/resume') {
+    return send({ id, result: { thread: { id: params.threadId }, model: params.model, reasoningEffort: 'medium' } });
+  }
+  if (method !== 'turn/start') return;
+
+  const promptText = String(params.input?.[0]?.text || '');
+  let summary = 'Updated workspace.';
+  if (/Integration Merge Conflict Resolution/.test(promptText)) {
+    fs.writeFileSync(path.join(params.cwd, 'shared.cjs'), 'module.exports = { a: 1, b: 2 };\n', 'utf8');
+    summary = 'Resolved merge conflict in shared.cjs preserving both a and b.';
+  } else if (/Integration Verification Failure Resolution/.test(promptText)) {
+    fs.writeFileSync(path.join(params.cwd, 'caller.cjs'), 'const { compute } = require("./service.cjs"); module.exports = () => compute(21);\n', 'utf8');
+    summary = 'Fixed caller.cjs to use service.cjs compute export.';
+  } else if (/Parallel Work Track 1 of 2/.test(promptText)) {
+    if (config.scenario === 'git-conflict') {
+      fs.writeFileSync(path.join(params.cwd, 'shared.cjs'), 'module.exports = { a: 1 };\n', 'utf8');
+      summary = 'Added export a to shared.cjs.';
+    } else {
+      fs.writeFileSync(path.join(params.cwd, 'service.cjs'), 'module.exports = { compute: (x) => x * 2 };\n', 'utf8');
+      summary = 'Implemented compute(x) in service.cjs.';
+    }
+  } else if (/Parallel Work Track 2 of 2/.test(promptText)) {
+    if (config.scenario === 'git-conflict') {
+      fs.writeFileSync(path.join(params.cwd, 'shared.cjs'), 'module.exports = { b: 2 };\n', 'utf8');
+      summary = 'Added export b to shared.cjs.';
+    } else {
+      fs.writeFileSync(path.join(params.cwd, 'caller.cjs'), 'const { computeValue } = require("./service.cjs"); module.exports = () => computeValue(21);\n', 'utf8');
+      summary = 'Implemented caller.cjs invoking computeValue.';
+    }
+  }
+
+  const turnId = 'par-turn-' + Date.now();
+  send({ id, result: { turn: { id: turnId, status: 'inProgress' } } });
+  send({
+    method: 'item/completed',
+    params: {
+      threadId: params.threadId,
+      turnId,
+      item: {
+        type: 'agentMessage',
+        id: 'final-' + turnId,
+        phase: 'final_answer',
+        text: JSON.stringify({ status: 'ready', summary, blocker: null }),
+      },
+    },
+  });
+  send({ method: 'turn/completed', params: { threadId: params.threadId, turn: { id: turnId, status: 'completed' } } });
+});
+`;
+
+  for (const scenario of ['git-conflict', 'integration-test-failed'] as const) {
+    const root = await realpath(await mkdtemp(path.join(os.tmpdir(), `kernel-plan-stage4-${scenario}-`)));
+    const projectRoot = path.join(root, 'repo');
+    const runtimeHome = path.join(root, 'runtime');
+    const planPath = path.join(root, 'plan.md');
+    const serverPath = path.join(root, 'parallel-server.cjs');
+    const env = cleanEnv();
+
+    try {
+      await mkdir(runtimeHome, { recursive: true });
+      await initGitRepo(projectRoot, scenario === 'git-conflict'
+        ? {
+            'package.json': JSON.stringify({ name: 'par-conflict', scripts: { test: 'node test.cjs' } }),
+            'shared.cjs': 'module.exports = {};\n',
+            'test.cjs': 'const assert = require("node:assert/strict"); const s = require("./shared.cjs"); assert.equal(s.a, 1); assert.equal(s.b, 2);\n',
+          }
+        : {
+            'package.json': JSON.stringify({ name: 'par-int-fail', scripts: { test: 'node test.cjs' } }),
+            'test.cjs': 'const assert = require("node:assert/strict"); const call = require("./caller.cjs"); assert.equal(call(), 42);\n',
+          });
+      await writeFile(serverPath, parallelServer, 'utf8');
+      await writeFile(planPath, [
+        '# 병렬 작업 통합 검증',
+        '',
+        '## 병렬 작업',
+        '- 첫 번째 모듈 변경을 구현한다.',
+        '- 두 번째 모듈 변경을 구현한다.',
+        '',
+        '## 인수 조건',
+        '- 통합된 제품이 전체 테스트를 통과한다.',
+      ].join('\n'), 'utf8');
+
+      const stdout: string[] = [];
+      const stderr: string[] = [];
+      const res = await kernelMain(
+        [
+          'next', '--plan', planPath,
+          '--project-root', projectRoot,
+          '--runtime-home', runtimeHome,
+          '--provider', 'codex',
+          '--session-id', `codex:stage4-par-${scenario}`,
+          '--model', 'fixture-model',
+          '--effort', 'medium',
+          '--json',
+        ],
+        {
+          cwd: projectRoot,
+          env,
+          managedRuntimeHome: process.cwd(),
+          stdout: (v) => stdout.push(String(v)),
+          stderr: (v) => stderr.push(String(v)),
+          planTransportOptions: {
+            executable: process.execPath,
+            args: [serverPath, JSON.stringify({ scenario })],
+          },
+        },
+      );
+
+      const body = JSON.parse((stdout.length > 0 ? stdout : stderr).join('\n'));
+      assert.equal(res.exitCode, 0, JSON.stringify(body));
+      assert.equal(body.executionMode, 'parallel');
+      assert.equal(body.status, 'completed');
+      assert.equal(body.parallelTracks.length, 2);
+      assert.equal(body.integrationResolutions.length, 1);
+      assert.equal(body.integrationResolutions[0].conflictKind, scenario);
+      assert.equal(body.integrationResolutions[0].writerExclusion.verified, true);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  }
+});
