@@ -1,5 +1,0 @@
-import { resolveAntigravity } from '../app-resolver/antigravity.mjs';
-import { buildLaunchSpec } from '../launch-adapter.mjs';
-export async function characterizeAntigravity(options = {}) { const discovery = await resolveAntigravity(options); return { ...discovery, processSpecificHome: true, geminiSurface: { providerHome: 'process-scoped', skillsRoot: 'process-scoped', rulesRoot: 'process-scoped' }, sensitiveContentRead: false }; }
-export function buildAntigravityLaunch({ sourceRoot, roots, executable, extraArgs = [] } = {}) { return buildLaunchSpec({ surface: 'antigravity_desktop', sourceRoot, roots, command: executable || 'Antigravity.exe', args: ['--user-data-dir', roots.appDataRoot, ...extraArgs] }); }
-export function verifyAntigravityChild({ expectedProviderHome, childEnvironment = {}, childArgs = [], expectedAppDataRoot } = {}) { const home = childEnvironment.GEMINI_HOME || childEnvironment.ANTIGRAVITY_HOME; const appData = childArgs.includes(expectedAppDataRoot); return { status: home === expectedProviderHome && appData ? 'verified' : 'shared_mutable_surface', effectiveHome: home || null, appDataArgumentPresent: appData, sensitiveContentRead: false }; }

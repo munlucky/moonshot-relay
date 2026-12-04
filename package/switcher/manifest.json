@@ -1,9 +1,0 @@
-{
-  "schemaVersion": 1,
-  "productId": "moon-harness-switcher",
-  "entrypoint": "bin/moon-harness-switcher.mjs",
-  "ownedStatic": ["bin/moon-harness-switcher.mjs", "scripts/switcher/", "schemas/harness-switcher.*", "package/switcher/"],
-  "stateRoot": "~/.moon-harness-switcher",
-  "runtime": "moon-relay-kernel",
-  "preservedRoots": ["~/.codex", "~/.claude", "~/.qwen", "~/.gemini"]
-}

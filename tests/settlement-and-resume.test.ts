@@ -1,0 +1,258 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { test } from 'node:test';
+import { runRelayCli } from '../src/cli/relay.js';
+import { normalizeTaskContract } from '../src/contracts/task-contract.js';
+import type { WorkerAdapter, WorkerTurnOutcome, WorkerTurnRequest } from '../src/contracts/worker-contract.js';
+import { ShellFactCollector } from '../src/core/fact-collector.js';
+import type { JevJudge } from '../src/core/jev-judge.js';
+import { LoopRunner } from '../src/core/loop-runner.js';
+import { RunStore } from '../src/storage/run-store.js';
+
+const git = (cwd: string, args: string[]): string => {
+  const res = spawnSync('git', args, { cwd, encoding: 'utf8', windowsHide: true });
+  assert.equal(res.status, 0, res.stderr || res.stdout);
+  return res.stdout.trim();
+};
+
+const safeRm = async (dir: string): Promise<void> => {
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    try {
+      await rm(dir, { recursive: true, force: true });
+      return;
+    } catch (error) {
+      const code = error && typeof error === 'object' && 'code' in error ? String(error.code) : '';
+      if (code === 'EBUSY' && attempt < 4) {
+        await new Promise((resolve) => setTimeout(resolve, 100 * (attempt + 1)));
+        continue;
+      }
+      if (code !== 'EBUSY') throw error;
+    }
+  }
+};
+
+const createRepo = async (prefix: string): Promise<string> => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), prefix));
+  git(dir, ['init', '-b', 'main']);
+  git(dir, ['config', 'user.name', 'Relay Settlement Test']);
+  git(dir, ['config', 'user.email', 'settlement@example.invalid']);
+  await writeFile(path.join(dir, 'value.txt'), 'base');
+  git(dir, ['add', '.']);
+  git(dir, ['commit', '-m', 'initial']);
+  return dir;
+};
+
+const readyOutcome = (req: WorkerTurnRequest, idx = 1): WorkerTurnOutcome => ({
+  runId: req.runId,
+  threadId: req.resumeThreadId ?? `thread-${idx}`,
+  turnId: `turn-${idx}`,
+  status: 'completed',
+  turnSettled: true,
+  usage: null,
+  executionError: null,
+  signalStatus: 'valid',
+  signal: { status: 'ready', summary: `Ready ${idx}` },
+  rawMessage: JSON.stringify({ status: 'ready', summary: `Ready ${idx}` }),
+});
+
+const PASS_CMD = 'node -e "process.exit(0)"';
+
+test('Unified settlement rule: unsettled resume blocks writes & runs read-only Jev inspection, then --confirm-settled preserves & completes', async (t) => {
+  const repo = await createRepo('relay-settle-repo-');
+  const stateDir = await mkdtemp(path.join(os.tmpdir(), 'relay-settle-state-'));
+  const store = new RunStore(path.join(stateDir, 'relay.sqlite'));
+  t.after(async () => {
+    store.close();
+    await safeRm(stateDir);
+    await safeRm(repo);
+  });
+
+  const contract = normalizeTaskContract({
+    taskId: 'unsettled-resume',
+    objective: 'Finish value.txt',
+    slices: [
+      {
+        sliceId: 's1',
+        objective: 'Write done into value.txt',
+        verificationCommands: ['node -e "if (require(\'fs\').readFileSync(\'value.txt\',\'utf8\')!==\'done\') process.exit(1)"'],
+      },
+    ],
+  });
+
+  // Turn 1 leaves turnSettled=false -> halted_unsettled with in_flight_attempt_id still set!
+  let workerCalls = 0;
+  const adapter: WorkerAdapter = {
+    async runTurn(req) {
+      workerCalls += 1;
+      if (workerCalls === 1) {
+        await writeFile(path.join(req.cwd, 'unrecorded-work.txt'), 'partial-work');
+        return {
+          ...readyOutcome(req, 1),
+          status: 'unknown',
+          turnSettled: false,
+          executionError: { code: 'codex_turn_settlement_unconfirmed', message: 'No close event' },
+        };
+      }
+      // After --confirm-settled, unrecorded-work.txt was preserved in recovery commit!
+      assert.equal(existsSync(path.join(req.cwd, 'unrecorded-work.txt')), true);
+      await writeFile(path.join(req.cwd, 'value.txt'), 'done');
+      return readyOutcome(req, workerCalls);
+    },
+  };
+
+  const jevTriggers: string[] = [];
+  const jevJudge: JevJudge = {
+    async judge(input) {
+      jevTriggers.push(input.context.trigger ?? 'none');
+      if (input.context.trigger === 'unsettled_resume_inspection') {
+        assert.equal(input.context.unsettledInfo?.readOnlyInspectionOnly, true);
+        assert.deepEqual(input.context.changedPaths, ['unrecorded-work.txt']);
+        return {
+          action: 'continue_session',
+          directive: 'Once operator confirms settlement, preserve unrecorded-work.txt and finish value.txt.',
+        };
+      }
+      return {
+        action: 'continue_session',
+        directive: 'Proceed to finalize value.txt with done.',
+      };
+    },
+  };
+
+  const runner = new LoopRunner({ store, adapter, jevJudge });
+  const halted = await runner.startRun({
+    runId: 'unsettled-1',
+    repoRoot: repo,
+    contract,
+    worktreesRoot: path.join(stateDir, 'wt'),
+  });
+  assert.equal(halted.status, 'halted_unsettled');
+  const headBeforeResume = git(halted.snapshot.run.worktreePath, ['rev-parse', 'HEAD']);
+
+  // Resume WITHOUT --confirm-settled: MUST NOT commit/reset/run worker; runs read-only Jev inspection only!
+  const inspected = await runner.resumeRun({ runId: 'unsettled-1' });
+  assert.equal(inspected.status, 'halted_unsettled');
+  assert.equal(inspected.haltReason, 'settlement_unconfirmed_requires_confirm_settled');
+  assert.equal(workerCalls, 1, 'No worker turn allowed before --confirm-settled');
+  assert.equal(git(halted.snapshot.run.worktreePath, ['rev-parse', 'HEAD']), headBeforeResume, 'HEAD must not move');
+  assert.equal(await readFile(path.join(halted.snapshot.run.worktreePath, 'unrecorded-work.txt'), 'utf8'), 'partial-work');
+  assert.equal(inspected.lastJevDecision?.action, 'continue_session');
+  assert.deepEqual(jevTriggers, ['unsettled_resume_inspection']);
+
+  // Resume WITH --confirm-settled: preserves unrecorded-work.txt as commit -> consults Jev -> completes!
+  const completed = await runner.resumeRun({
+    runId: 'unsettled-1',
+    confirmSettled: true,
+    landToTargetBranch: true,
+  });
+  assert.equal(completed.status, 'completed');
+  assert.equal(completed.landed, true);
+  assert.equal(await readFile(path.join(repo, 'value.txt'), 'utf8'), 'done');
+  assert.equal(await readFile(path.join(repo, 'unrecorded-work.txt'), 'utf8'), 'partial-work');
+  assert.deepEqual(jevTriggers, ['unsettled_resume_inspection', 'resumed_with_preserved_unrecorded_changes']);
+});
+
+test('FinalGate crash resume (0 worker calls), final-budget completion, model/effort inheritance, and CLI smoke', async (t) => {
+  const repo = await createRepo('relay-fg-repo-');
+  const stateDir = await mkdtemp(path.join(os.tmpdir(), 'relay-fg-state-'));
+  const store = new RunStore(path.join(stateDir, 'relay.sqlite'));
+  t.after(async () => {
+    store.close();
+    await safeRm(stateDir);
+    await safeRm(repo);
+  });
+
+  const contract = normalizeTaskContract({
+    taskId: 'fg-resume',
+    objective: 'Complete on final budget and resume finalGate',
+    slices: [{ sliceId: 's1', objective: 'Update value.txt', verificationCommands: [PASS_CMD] }],
+    finalGateCommands: [PASS_CMD],
+  });
+
+  const realCollector = new ShellFactCollector();
+  const noopJudge: JevJudge = {
+    async judge() {
+      return { action: 'continue_session', directive: 'Continue' };
+    },
+  };
+
+  // Budget = 1 model call total: worker consumes the 1st and final call, Host slice check + finalGate must NOT be blocked by budget!
+  const crashingRunner = new LoopRunner({
+    store,
+    budget: { maxSliceModelCalls: 1, maxTotalModelCalls: 1 },
+    adapter: {
+      async runTurn(req) {
+        await writeFile(path.join(req.cwd, 'value.txt'), 'done');
+        return readyOutcome(req, 1);
+      },
+    },
+    jevJudge: noopJudge,
+    factCollector: {
+      async runChecks(input) {
+        if (input.phase === 'final_gate') throw new Error('injected-final-gate-crash');
+        return realCollector.runChecks(input);
+      },
+    },
+  });
+
+  await assert.rejects(
+    () => crashingRunner.startRun({
+      runId: 'fg-1',
+      repoRoot: repo,
+      contract,
+      worktreesRoot: path.join(stateDir, 'wt'),
+      model: 'inherited-model',
+      effort: 'high',
+    }),
+    /injected-final-gate-crash/,
+  );
+
+  // Simulate clean settlement after crash (no active process) and resume -> completes finalGate with 0 worker calls!
+  let resumedWorkerCalls = 0;
+  const resumedRunner = new LoopRunner({
+    store,
+    budget: { maxSliceModelCalls: 1, maxTotalModelCalls: 1 },
+    adapter: {
+      async runTurn(req) {
+        resumedWorkerCalls += 1;
+        return readyOutcome(req, 2);
+      },
+    },
+    jevJudge: noopJudge,
+  });
+
+  // Note: crash happened inside final_gate verification so in_flight_attempt_id is non-null -> --confirm-settled clears it and finishes finalGate!
+  const fgResumed = await resumedRunner.resumeRun({
+    runId: 'fg-1',
+    confirmSettled: true,
+    landToTargetBranch: false,
+  });
+  // After confirmed settlement on clean tree in final_gate, Jev runs if budget allows; let's verify clean settled final_gate resume with 0 worker calls on a settled pause too:
+  assert.equal(resumedWorkerCalls, 0);
+  assert.ok(fgResumed.snapshot.run.model === 'inherited-model');
+  assert.ok(fgResumed.snapshot.run.effort === 'high');
+
+  // Settled final_gate direct resume (inFlightAttemptId === null) completes with 0 extra model calls even when budget is 1/1!
+  store.updateRunState({
+    runId: 'fg-1',
+    status: 'paused_blocked',
+    executionPhase: 'final_gate',
+    inFlightAttemptId: null,
+    haltReason: 'operator_pause_before_final_gate',
+  });
+  const directFg = await resumedRunner.resumeRun({ runId: 'fg-1', landToTargetBranch: true });
+  assert.equal(directFg.status, 'completed');
+  assert.equal(directFg.landed, true);
+  assert.equal(resumedWorkerCalls, 0);
+  assert.equal(await readFile(path.join(repo, 'value.txt'), 'utf8'), 'done');
+
+  // CLI help & status smoke
+  const out: string[] = [];
+  const helpRes = await runRelayCli(['--help'], { emitOutput: (l) => out.push(l) });
+  assert.equal(helpRes.exitCode, 0);
+  assert.match(out.join('\n'), /--confirm-settled/);
+});

@@ -1,0 +1,1194 @@
+import crypto from 'node:crypto';
+import {
+  createDefaultBudgetPolicy,
+  createDefaultRetryPolicy,
+  createDefaultSessionTransitionPolicy,
+  type BudgetPolicy,
+  type ConditionalNote,
+  type RetryPolicy,
+  type SessionTransitionPolicy,
+  type VerificationCheckSummary,
+} from '../contracts/policy.js';
+import type { SliceDefinition, TaskContract } from '../contracts/task-contract.js';
+import type { WorkerAdapter, WorkerExecutionError, WorkerSignal } from '../contracts/worker-contract.js';
+import type { RunSnapshot, RunStatus, RunStore } from '../storage/run-store.js';
+import {
+  createRunWorktree,
+  landCommitToTargetBranch,
+  openRunWorktree,
+  resolveCurrentBranchName,
+  type RunWorktreeHandle,
+} from '../workspace/run-worktree.js';
+import { ShellFactCollector, type FactCollector } from './fact-collector.js';
+import type { JevDecision, JevJudge } from './jev-judge.js';
+import { ModelGateway } from './model-gateway.js';
+import { renderRunContext, type RunContext } from './run-context.js';
+
+export interface LoopRunnerOptions {
+  store: RunStore;
+  adapter: WorkerAdapter;
+  jevJudge: JevJudge;
+  factCollector?: FactCollector;
+  budget?: Partial<BudgetPolicy>;
+  retryPolicy?: RetryPolicy;
+  sessionTransitionPolicy?: SessionTransitionPolicy;
+}
+
+export interface StartRunInput {
+  runId?: string;
+  repoRoot: string;
+  contract: TaskContract;
+  contractDir?: string | null;
+  worktreesRoot?: string;
+  baseRef?: string;
+  targetBranch?: string | null;
+  landToTargetBranch?: boolean;
+  model?: string;
+  effort?: string;
+  signal?: AbortSignal;
+  stopAfterWorkerTurns?: number;
+}
+
+export interface ResumeRunInput {
+  runId: string;
+  clarificationAnswer?: string | null;
+  confirmSettled?: boolean;
+  landToTargetBranch?: boolean;
+  model?: string;
+  effort?: string;
+  signal?: AbortSignal;
+  stopAfterWorkerTurns?: number;
+}
+
+export interface LoopRunResult {
+  runId: string;
+  status: RunStatus;
+  haltReason: string | null;
+  finalCommitSha: string | null;
+  landed: boolean;
+  verifiedCheckpointSha: string | null;
+  workerTurnsExecuted: number;
+  lastJevDecision: JevDecision | null;
+  snapshot: RunSnapshot;
+}
+
+interface PendingJevRequest {
+  trigger: string;
+  slice: SliceDefinition | null;
+  attemptId: string | null;
+  attemptCommitSha: string | null;
+  changedPaths: string[];
+  mutatedPaths: string[];
+  verificationChecks: VerificationCheckSummary[];
+  executionError: WorkerExecutionError | null;
+  workerSignal: WorkerSignal | null;
+  rawWorkerMessage: string | null;
+  contextTokens: number | null;
+  independentBoundary?: boolean;
+  directive: string;
+}
+
+const completedSliceIdsOf = (snapshot: RunSnapshot): string[] => (
+  snapshot.slices.filter((s) => s.status === 'completed').map((s) => s.sliceId)
+);
+
+const findSlice = (contract: TaskContract, sliceId: string | null): SliceDefinition | null => (
+  sliceId ? (contract.slices.find((s) => s.sliceId === sliceId) ?? null) : null
+);
+
+const nextSliceAfter = (contract: TaskContract, sliceId: string): SliceDefinition | null => {
+  const index = contract.slices.findIndex((s) => s.sliceId === sliceId);
+  if (index < 0 || index + 1 >= contract.slices.length) return null;
+  return contract.slices[index + 1] ?? null;
+};
+
+const toCheckSummaries = (
+  checks: readonly {
+    command: string;
+    exitCode: number | null;
+    timedOut: boolean;
+    passed: boolean;
+    stdoutExcerpt: string;
+    stderrExcerpt: string;
+  }[],
+): VerificationCheckSummary[] => checks.map((c) => ({
+  command: c.command,
+  exitCode: c.exitCode,
+  timedOut: c.timedOut,
+  passed: c.passed,
+  stdoutExcerpt: c.stdoutExcerpt,
+  stderrExcerpt: c.stderrExcerpt,
+}));
+
+export class LoopRunner {
+  private readonly store: RunStore;
+  private readonly adapter: WorkerAdapter;
+  private readonly jevJudge: JevJudge;
+  private readonly factCollector: FactCollector;
+  private readonly gateway: ModelGateway;
+  private readonly retryPolicy: RetryPolicy;
+  private readonly sessionTransitionPolicy: SessionTransitionPolicy;
+
+  constructor(options: LoopRunnerOptions) {
+    this.store = options.store;
+    this.adapter = options.adapter;
+    this.jevJudge = options.jevJudge;
+    this.factCollector = options.factCollector ?? new ShellFactCollector();
+    this.gateway = new ModelGateway({
+      store: options.store,
+      budget: createDefaultBudgetPolicy(options.budget),
+    });
+    this.retryPolicy = options.retryPolicy ?? createDefaultRetryPolicy(1);
+    this.sessionTransitionPolicy = options.sessionTransitionPolicy ?? createDefaultSessionTransitionPolicy();
+  }
+
+  async startRun(input: StartRunInput): Promise<LoopRunResult> {
+    const runId = input.runId?.trim() || `run-${crypto.randomUUID().slice(0, 8)}`;
+    const firstSlice = input.contract.slices[0];
+    if (!firstSlice) {
+      throw new Error('task_contract_slices_required');
+    }
+
+    const worktree = await createRunWorktree({
+      repoRoot: input.repoRoot,
+      runId,
+      ...(input.worktreesRoot ? { worktreesRoot: input.worktreesRoot } : {}),
+      ...(input.baseRef ? { baseRef: input.baseRef } : {}),
+    });
+
+    const targetBranch = input.targetBranch !== undefined
+      ? input.targetBranch
+      : resolveCurrentBranchName(input.repoRoot);
+
+    const initialPrompt = renderRunContext({
+      target: 'worker',
+      contract: input.contract,
+      activeSlice: firstSlice,
+      completedSliceIds: [],
+      startBaselineSha: worktree.startBaselineSha,
+      verifiedCheckpointSha: null,
+      conditionalNotes: [],
+      directive: `Implement slice "${firstSlice.sliceId}": ${firstSlice.objective}`,
+    });
+
+    this.store.createRun({
+      runId,
+      repoRoot: worktree.repoRoot,
+      contractDir: input.contractDir ?? null,
+      contract: input.contract,
+      targetBranch,
+      worktreePath: worktree.worktreePath,
+      runBranch: worktree.runBranch,
+      startBaselineSha: worktree.startBaselineSha,
+      initialPrompt,
+      model: input.model ?? null,
+      effort: input.effort ?? null,
+    });
+
+    return this.executeLoop({
+      runId,
+      worktree,
+      landToTargetBranch: input.landToTargetBranch === true,
+      ...(input.model !== undefined ? { model: input.model } : {}),
+      ...(input.effort !== undefined ? { effort: input.effort } : {}),
+      ...(input.signal !== undefined ? { signal: input.signal } : {}),
+      ...(input.stopAfterWorkerTurns !== undefined
+        ? { stopAfterWorkerTurns: input.stopAfterWorkerTurns }
+        : {}),
+    });
+  }
+
+  async resumeRun(input: ResumeRunInput): Promise<LoopRunResult> {
+    const initialSnapshot = this.store.getRunSnapshot(input.runId);
+    if (!initialSnapshot) {
+      throw new Error(`run_not_found:${input.runId}`);
+    }
+
+    const run = initialSnapshot.run;
+    if (run.status === 'completed') {
+      if (input.landToTargetBranch && !run.landed && run.finalCommitSha && run.targetBranch) {
+        const landRes = landCommitToTargetBranch({
+          repoRoot: run.repoRoot,
+          startBaselineSha: run.startBaselineSha,
+          finalCommitSha: run.finalCommitSha,
+          targetBranch: run.targetBranch,
+        });
+        this.store.updateRunState({
+          runId: run.runId,
+          landed: landRes.landed,
+          landReason: landRes.reason ?? null,
+        });
+      }
+      return this.buildResult(run.runId, 0, null);
+    }
+
+    const worktree = openRunWorktree({
+      repoRoot: run.repoRoot,
+      runId: run.runId,
+      worktreePath: run.worktreePath,
+      runBranch: run.runBranch,
+      startBaselineSha: run.startBaselineSha,
+      verifiedCheckpointSha: run.verifiedCheckpointSha,
+    });
+
+    const effectiveModel = input.model ?? run.model ?? undefined;
+    const effectiveEffort = input.effort ?? run.effort ?? undefined;
+    if (input.model !== undefined || input.effort !== undefined) {
+      this.store.updateRunState({
+        runId: run.runId,
+        model: effectiveModel ?? null,
+        effort: effectiveEffort ?? null,
+      });
+    }
+
+    // Unified settlement rule across live execution and resume (no OS process tracking):
+    const isUnsettled = run.inFlightAttemptId !== null || run.status === 'halted_unsettled';
+    const dirtyPaths = worktree.getStatusChangedPaths();
+    const activeSlice = findSlice(run.contract, run.activeSliceId)
+      ?? run.contract.slices[run.contract.slices.length - 1]
+      ?? null;
+
+    if (isUnsettled && input.confirmSettled !== true) {
+      // Unconfirmed settlement: block ALL writes/commits/resets and run read-only Jev inspection first.
+      const inspectionContext: RunContext = {
+        target: 'jev',
+        contract: run.contract,
+        activeSlice,
+        completedSliceIds: completedSliceIdsOf(initialSnapshot),
+        startBaselineSha: run.startBaselineSha,
+        verifiedCheckpointSha: run.verifiedCheckpointSha,
+        changedPaths: dirtyPaths,
+        trigger: 'unsettled_resume_inspection',
+        unsettledInfo: {
+          inFlightAttemptId: run.inFlightAttemptId,
+          haltReason: run.haltReason,
+          readOnlyInspectionOnly: true,
+        },
+        conditionalNotes: run.conditionalNotes,
+        directive: 'Prior execution settlement is unconfirmed. Inspect the worktree read-only and report recommended next action without assuming the prior process has stopped.',
+      };
+
+      const judgeOutcome = await this.invokeJevWithRetry({
+        runId: run.runId,
+        sliceId: activeSlice?.sliceId ?? null,
+        worktreePath: worktree.worktreePath,
+        context: inspectionContext,
+        model: effectiveModel ?? null,
+        effort: effectiveEffort ?? null,
+        ...(input.signal ? { signal: input.signal } : {}),
+      });
+
+      const jevDecision = judgeOutcome.kind === 'decision' ? judgeOutcome.decision : null;
+      const lastJevReport = judgeOutcome.kind === 'decision'
+        ? { mode: 'read_only_unsettled_inspection', decision: judgeOutcome.decision }
+        : { mode: 'read_only_unsettled_inspection', status: judgeOutcome.kind, detail: judgeOutcome.reason };
+      this.store.updateRunState({
+        runId: run.runId,
+        status: 'halted_unsettled',
+        haltReason: 'settlement_unconfirmed_requires_confirm_settled',
+        lastJevReport,
+      });
+
+      return this.buildResult(run.runId, 0, jevDecision);
+    }
+
+    let pendingJev: PendingJevRequest | null = null;
+
+    if (isUnsettled && input.confirmSettled === true) {
+      this.store.updateRunState({
+        runId: run.runId,
+        inFlightAttemptId: null,
+        status: 'running',
+        haltReason: null,
+      });
+    }
+
+    if (dirtyPaths.length > 0) {
+      const attemptNumber = initialSnapshot.attempts.length + 1;
+      const attemptId = `${run.runId}-attempt-${attemptNumber}`;
+      const recoverySlice = activeSlice ?? run.contract.slices[0]!;
+      const committed = worktree.commitSettledAttempt({
+        settled: true,
+        sliceId: recoverySlice.sliceId,
+        attemptNumber,
+        message: `relay(${run.runId}): preserved unrecorded changes on settled resume`,
+      });
+      this.store.recordAttempt({
+        attemptId,
+        runId: run.runId,
+        sliceId: recoverySlice.sliceId,
+        attemptNumber,
+        threadId: run.activeThreadId,
+        turnId: null,
+        parentCommitSha: committed.parentCommitSha,
+        attemptCommitSha: committed.attemptCommitSha,
+        turnStatus: 'interrupted',
+        turnSettled: true,
+        changedPaths: committed.changedPaths,
+        usage: null,
+        executionError: null,
+        signalStatus: 'missing',
+        workerSignal: null,
+        rawMessage: null,
+      });
+      this.store.updateRunState({
+        runId: run.runId,
+        status: 'running',
+        haltReason: null,
+        needsJevOnResume: false,
+      });
+      pendingJev = {
+        trigger: 'resumed_with_preserved_unrecorded_changes',
+        slice: recoverySlice,
+        attemptId,
+        attemptCommitSha: committed.attemptCommitSha,
+        changedPaths: committed.changedPaths,
+        mutatedPaths: [],
+        verificationChecks: [],
+        executionError: null,
+        workerSignal: null,
+        rawWorkerMessage: null,
+        contextTokens: null,
+        directive: 'Unrecorded changes were preserved in the recovery commit. Inspect the tree and choose how to proceed.',
+      };
+    } else if (isUnsettled && input.confirmSettled === true) {
+      pendingJev = {
+        trigger: 'resumed_after_confirmed_settlement',
+        slice: activeSlice,
+        attemptId: initialSnapshot.attempts[initialSnapshot.attempts.length - 1]?.attemptId ?? null,
+        attemptCommitSha: worktree.getHeadSha(),
+        changedPaths: [],
+        mutatedPaths: [],
+        verificationChecks: [],
+        executionError: null,
+        workerSignal: null,
+        rawWorkerMessage: null,
+        contextTokens: null,
+        directive: 'Operator confirmed prior execution settled with a clean worktree. Choose how to proceed.',
+      };
+    } else if (run.status === 'paused_clarification') {
+      const answer = input.clarificationAnswer?.trim();
+      if (!answer) {
+        return this.buildResult(run.runId, 0, null);
+      }
+      const nextPrompt = renderRunContext({
+        target: 'worker',
+        contract: run.contract,
+        activeSlice,
+        completedSliceIds: completedSliceIdsOf(initialSnapshot),
+        startBaselineSha: run.startBaselineSha,
+        verifiedCheckpointSha: run.verifiedCheckpointSha,
+        conditionalNotes: run.conditionalNotes,
+        directive: `User clarification received:\n${answer}\n\nContinue implementing slice "${activeSlice?.sliceId ?? 'current'}".`,
+      });
+      this.store.updateRunState({
+        runId: run.runId,
+        status: 'running',
+        haltReason: null,
+        pendingPrompt: nextPrompt,
+      });
+    } else if (run.status === 'paused_judge_unavailable' || run.needsJevOnResume) {
+      const lastAttempt = initialSnapshot.attempts[initialSnapshot.attempts.length - 1] ?? null;
+      const lastVerifications = lastAttempt
+        ? initialSnapshot.verifications.filter((v) => v.attemptId === lastAttempt.attemptId)
+        : [];
+      this.store.updateRunState({
+        runId: run.runId,
+        status: 'running',
+        haltReason: null,
+        needsJevOnResume: false,
+      });
+      pendingJev = {
+        trigger: 'resumed_judge_retry',
+        slice: activeSlice,
+        attemptId: lastAttempt?.attemptId ?? null,
+        attemptCommitSha: lastAttempt?.facts.attemptCommitSha ?? worktree.getHeadSha(),
+        changedPaths: lastAttempt?.facts.changedPaths ?? [],
+        mutatedPaths: lastAttempt?.facts.mutatedPaths ?? [],
+        verificationChecks: toCheckSummaries(lastVerifications),
+        executionError: lastAttempt?.facts.executionError ?? null,
+        workerSignal: lastAttempt?.signals.workerSignal ?? null,
+        rawWorkerMessage: lastAttempt?.signals.rawMessage ?? null,
+        contextTokens: lastAttempt?.facts.usage?.contextTokens ?? null,
+        directive: 'Jev judgment previously failed transiently. Re-inspect the preserved state and choose the next action.',
+      };
+    } else {
+      this.store.updateRunState({
+        runId: run.runId,
+        status: 'running',
+        haltReason: null,
+      });
+    }
+
+    return this.executeLoop({
+      runId: run.runId,
+      worktree,
+      landToTargetBranch: input.landToTargetBranch === true,
+      initialPendingJev: pendingJev,
+      ...(effectiveModel !== undefined ? { model: effectiveModel } : {}),
+      ...(effectiveEffort !== undefined ? { effort: effectiveEffort } : {}),
+      ...(input.signal !== undefined ? { signal: input.signal } : {}),
+      ...(input.stopAfterWorkerTurns !== undefined
+        ? { stopAfterWorkerTurns: input.stopAfterWorkerTurns }
+        : {}),
+    });
+  }
+
+  private async executeLoop(input: {
+    runId: string;
+    worktree: RunWorktreeHandle;
+    landToTargetBranch: boolean;
+    initialPendingJev?: PendingJevRequest | null;
+    model?: string;
+    effort?: string;
+    signal?: AbortSignal;
+    stopAfterWorkerTurns?: number;
+  }): Promise<LoopRunResult> {
+    let workerTurnsExecuted = 0;
+    let lastJevDecision: JevDecision | null = null;
+    let pendingJev: PendingJevRequest | null = input.initialPendingJev ?? null;
+
+    while (true) {
+      if (pendingJev) {
+        const req = pendingJev;
+        pendingJev = null;
+        const applied = await this.consultJevAndApply({
+          runId: input.runId,
+          worktree: input.worktree,
+          request: req,
+          model: input.model ?? null,
+          effort: input.effort ?? null,
+          ...(input.signal ? { signal: input.signal } : {}),
+        });
+        lastJevDecision = applied.decision ?? lastJevDecision;
+        if (!applied.continueLoop) {
+          return this.buildResult(input.runId, workerTurnsExecuted, lastJevDecision);
+        }
+        continue;
+      }
+
+      const snapshot = this.store.getRunSnapshot(input.runId);
+      if (!snapshot) throw new Error(`run_not_found:${input.runId}`);
+      const run = snapshot.run;
+
+      if (run.executionPhase === 'final_gate') {
+        const lastAttempt = snapshot.attempts[snapshot.attempts.length - 1];
+        const finalSlice = run.contract.slices[run.contract.slices.length - 1]!;
+        const fgOutcome = await this.runFinalGate({
+          runId: input.runId,
+          worktree: input.worktree,
+          contract: run.contract,
+          lastAttemptId: lastAttempt?.attemptId ?? `${input.runId}-final-gate`,
+          lastAttemptCommitSha: lastAttempt?.facts.attemptCommitSha ?? input.worktree.getHeadSha(),
+          finalSlice,
+          landToTargetBranch: input.landToTargetBranch,
+          targetBranch: run.targetBranch,
+        });
+        if (fgOutcome.kind === 'completed' || fgOutcome.kind === 'halted') {
+          return this.buildResult(input.runId, workerTurnsExecuted, lastJevDecision);
+        }
+        pendingJev = fgOutcome.pendingJev;
+        continue;
+      }
+
+      if (
+        input.stopAfterWorkerTurns !== undefined
+        && workerTurnsExecuted >= input.stopAfterWorkerTurns
+      ) {
+        return this.buildResult(input.runId, workerTurnsExecuted, lastJevDecision);
+      }
+
+      const activeSlice = findSlice(run.contract, run.activeSliceId);
+      if (!activeSlice) {
+        this.store.updateRunState({ runId: input.runId, executionPhase: 'final_gate' });
+        continue;
+      }
+
+      const attemptNumber = snapshot.attempts.length + 1;
+      const attemptId = `${input.runId}-attempt-${attemptNumber}`;
+      const prompt = run.pendingPrompt ?? renderRunContext({
+        target: 'worker',
+        contract: run.contract,
+        activeSlice,
+        completedSliceIds: completedSliceIdsOf(snapshot),
+        startBaselineSha: run.startBaselineSha,
+        verifiedCheckpointSha: run.verifiedCheckpointSha,
+        conditionalNotes: run.conditionalNotes,
+        directive: `Implement slice "${activeSlice.sliceId}": ${activeSlice.objective}`,
+      });
+
+      this.store.setInFlightAttempt(input.runId, attemptId);
+
+      const workerCall = await this.gateway.invoke(
+        { runId: input.runId, sliceId: activeSlice.sliceId },
+        () => this.adapter.runTurn({
+          runId: input.runId,
+          cwd: input.worktree.worktreePath,
+          prompt,
+          resumeThreadId: run.activeThreadId,
+          ...(input.model !== undefined ? { model: input.model } : {}),
+          ...(input.effort !== undefined ? { effort: input.effort } : {}),
+          ...(input.signal !== undefined ? { signal: input.signal } : {}),
+        }),
+      );
+
+      if (!workerCall.allowed) {
+        this.store.updateRunState({
+          runId: input.runId,
+          inFlightAttemptId: null,
+          status: 'halted_budget',
+          haltReason: workerCall.reason,
+        });
+        return this.buildResult(input.runId, workerTurnsExecuted, lastJevDecision);
+      }
+
+      workerTurnsExecuted += 1;
+      const outcome = workerCall.value;
+
+      if (!outcome.turnSettled) {
+        this.store.recordAttempt({
+          attemptId,
+          runId: input.runId,
+          sliceId: activeSlice.sliceId,
+          attemptNumber,
+          threadId: outcome.threadId,
+          turnId: outcome.turnId,
+          parentCommitSha: input.worktree.getHeadSha(),
+          attemptCommitSha: null,
+          turnStatus: outcome.status,
+          turnSettled: false,
+          changedPaths: [],
+          usage: outcome.usage,
+          executionError: outcome.executionError,
+          signalStatus: outcome.signalStatus,
+          workerSignal: outcome.signal,
+          rawMessage: outcome.rawMessage,
+          clearInFlight: false,
+        });
+        this.store.updateRunState({
+          runId: input.runId,
+          status: 'halted_unsettled',
+          haltReason: outcome.executionError?.code ?? 'worker_turn_unsettled',
+        });
+        return this.buildResult(input.runId, workerTurnsExecuted, lastJevDecision);
+      }
+
+      const committed = input.worktree.commitSettledAttempt({
+        settled: true,
+        sliceId: activeSlice.sliceId,
+        attemptNumber,
+      });
+
+      this.store.recordAttempt({
+        attemptId,
+        runId: input.runId,
+        sliceId: activeSlice.sliceId,
+        attemptNumber,
+        threadId: outcome.threadId,
+        turnId: outcome.turnId,
+        parentCommitSha: committed.parentCommitSha,
+        attemptCommitSha: committed.attemptCommitSha,
+        turnStatus: outcome.status,
+        turnSettled: true,
+        changedPaths: committed.changedPaths,
+        usage: outcome.usage,
+        executionError: outcome.executionError,
+        signalStatus: outcome.signalStatus,
+        workerSignal: outcome.signal,
+        rawMessage: outcome.rawMessage,
+      });
+
+      this.store.updateRunState({
+        runId: input.runId,
+        activeThreadId: outcome.threadId,
+      });
+
+      const cleanSignal = outcome.status === 'completed'
+        && outcome.executionError === null
+        && outcome.signalStatus === 'valid'
+        && outcome.signal !== null
+        ? outcome.signal
+        : null;
+
+      if (!cleanSignal) {
+        pendingJev = {
+          trigger: outcome.executionError ? 'worker_execution_error' : 'worker_signal_anomaly',
+          slice: activeSlice,
+          attemptId,
+          attemptCommitSha: committed.attemptCommitSha,
+          changedPaths: committed.changedPaths,
+          mutatedPaths: [],
+          verificationChecks: [],
+          executionError: outcome.executionError,
+          workerSignal: outcome.signal,
+          rawWorkerMessage: outcome.rawMessage,
+          contextTokens: outcome.usage?.contextTokens ?? null,
+          directive: 'Worker turn ended with an error or non-conforming signal. Attempt changes are preserved; inspect and decide the next action.',
+        };
+        continue;
+      }
+
+      if (cleanSignal.status === 'continue') {
+        const nextPrompt = renderRunContext({
+          target: 'worker',
+          contract: run.contract,
+          activeSlice,
+          completedSliceIds: completedSliceIdsOf(snapshot),
+          startBaselineSha: run.startBaselineSha,
+          verifiedCheckpointSha: run.verifiedCheckpointSha,
+          lastAttemptCommitSha: committed.attemptCommitSha,
+          contextTokens: outcome.usage?.contextTokens ?? null,
+          workerSignal: cleanSignal,
+          changedPaths: committed.changedPaths,
+          conditionalNotes: run.conditionalNotes,
+          directive: `Continue implementing slice "${activeSlice.sliceId}" from your last progress: ${cleanSignal.summary}`,
+        });
+        this.store.updateRunState({
+          runId: input.runId,
+          pendingPrompt: nextPrompt,
+        });
+        continue;
+      }
+
+      if (cleanSignal.status === 'question') {
+        pendingJev = {
+          trigger: 'worker_question',
+          slice: activeSlice,
+          attemptId,
+          attemptCommitSha: committed.attemptCommitSha,
+          changedPaths: committed.changedPaths,
+          mutatedPaths: [],
+          verificationChecks: [],
+          executionError: null,
+          workerSignal: cleanSignal,
+          rawWorkerMessage: outcome.rawMessage,
+          contextTokens: outcome.usage?.contextTokens ?? null,
+          directive: `Worker asked: "${cleanSignal.summary}". Answer from the repository/contract via continue_session/new_session if possible, or return ask_user if genuine user judgment is required.`,
+        };
+        continue;
+      }
+
+      // cleanSignal.status === 'ready' -> Host slice verification
+      const verifyResult = await this.runVerificationChecks({
+        runId: input.runId,
+        sliceId: activeSlice.sliceId,
+        attemptId,
+        phase: 'slice',
+        specs: activeSlice.skipVerification ? [] : activeSlice.verificationCommands,
+        worktree: input.worktree,
+      });
+
+      if (verifyResult.kind === 'unsettled') {
+        return this.buildResult(input.runId, workerTurnsExecuted, lastJevDecision);
+      }
+
+      if (verifyResult.kind === 'mutated') {
+        this.store.updateAttemptMutatedPaths(attemptId, verifyResult.mutatedPaths);
+        pendingJev = {
+          trigger: 'verification_mutated_worktree',
+          slice: activeSlice,
+          attemptId,
+          attemptCommitSha: committed.attemptCommitSha,
+          changedPaths: committed.changedPaths,
+          mutatedPaths: verifyResult.mutatedPaths,
+          verificationChecks: verifyResult.checks,
+          executionError: null,
+          workerSignal: cleanSignal,
+          rawWorkerMessage: null,
+          contextTokens: outcome.usage?.contextTokens ?? null,
+          directive: 'Verification mutated files in the worktree. Verification does not auto-commit changes; inspect the mutated paths and direct the worker to finalize the workspace before re-verifying.',
+        };
+        continue;
+      }
+
+      if (verifyResult.kind === 'failed') {
+        pendingJev = {
+          trigger: 'slice_verification_failed',
+          slice: activeSlice,
+          attemptId,
+          attemptCommitSha: committed.attemptCommitSha,
+          changedPaths: committed.changedPaths,
+          mutatedPaths: [],
+          verificationChecks: verifyResult.checks,
+          executionError: null,
+          workerSignal: cleanSignal,
+          rawWorkerMessage: null,
+          contextTokens: outcome.usage?.contextTokens ?? null,
+          directive: 'Slice verification failed. Inspect the preserved attempt tree and verification output, then choose continue_session, new_session (keep/restore_checkpoint), ask_user, or pause_blocked.',
+        };
+        continue;
+      }
+
+      // Slice verification passed cleanly with zero worktree mutations!
+      input.worktree.markVerifiedCheckpoint(committed.attemptCommitSha);
+      const nextSlice = nextSliceAfter(run.contract, activeSlice.sliceId);
+      this.store.markSliceCompleted({
+        runId: input.runId,
+        sliceId: activeSlice.sliceId,
+        verifiedCommitSha: committed.attemptCommitSha,
+        nextSliceId: nextSlice?.sliceId ?? null,
+      });
+
+      if (!nextSlice) {
+        continue;
+      }
+
+      const transitionMode = this.sessionTransitionPolicy.selectSliceTransitionMode({
+        completedSliceId: activeSlice.sliceId,
+        nextSliceId: nextSlice.sliceId,
+        independentBoundary: nextSlice.independentBoundary,
+        contextTokens: outcome.usage?.contextTokens ?? null,
+      });
+
+      if (transitionMode === 'ask_jev') {
+        pendingJev = {
+          trigger: 'slice_transition',
+          slice: nextSlice,
+          attemptId,
+          attemptCommitSha: committed.attemptCommitSha,
+          changedPaths: committed.changedPaths,
+          mutatedPaths: [],
+          verificationChecks: verifyResult.checks,
+          executionError: null,
+          workerSignal: cleanSignal,
+          rawWorkerMessage: null,
+          contextTokens: outcome.usage?.contextTokens ?? null,
+          independentBoundary: nextSlice.independentBoundary,
+          directive: `Slice "${activeSlice.sliceId}" passed verification. Next slice is "${nextSlice.sliceId}" (independentBoundary=${nextSlice.independentBoundary}). Choose continue_session or new_session (workspace: "keep") based on observed contextTokens and slice boundary.`,
+        };
+      } else {
+        const updatedSnapshot = this.store.getRunSnapshot(input.runId)!;
+        const nextPrompt = renderRunContext({
+          target: 'worker',
+          contract: run.contract,
+          activeSlice: nextSlice,
+          completedSliceIds: completedSliceIdsOf(updatedSnapshot),
+          startBaselineSha: run.startBaselineSha,
+          verifiedCheckpointSha: committed.attemptCommitSha,
+          lastAttemptCommitSha: committed.attemptCommitSha,
+          contextTokens: outcome.usage?.contextTokens ?? null,
+          independentBoundary: nextSlice.independentBoundary,
+          conditionalNotes: updatedSnapshot.run.conditionalNotes,
+          directive: `Proceed to slice "${nextSlice.sliceId}": ${nextSlice.objective}`,
+        });
+        this.store.updateRunState({
+          runId: input.runId,
+          pendingPrompt: nextPrompt,
+        });
+      }
+    }
+  }
+
+  private async runVerificationChecks(input: {
+    runId: string;
+    sliceId: string;
+    attemptId: string;
+    phase: 'slice' | 'final_gate';
+    specs: readonly { command: string; timeoutMs: number }[];
+    worktree: RunWorktreeHandle;
+  }): Promise<
+    | { kind: 'passed'; checks: VerificationCheckSummary[] }
+    | { kind: 'failed'; checks: VerificationCheckSummary[] }
+    | { kind: 'mutated'; checks: VerificationCheckSummary[]; mutatedPaths: string[] }
+    | { kind: 'unsettled' }
+  > {
+    if (input.specs.length === 0) {
+      return { kind: 'passed', checks: [] };
+    }
+
+    const treeBefore = input.worktree.getTreeSha('HEAD');
+    const guardId = `${input.attemptId}:${input.phase}:verify`;
+    this.store.setInFlightAttempt(input.runId, guardId);
+
+    const collected = await this.factCollector.runChecks({
+      cwd: input.worktree.worktreePath,
+      phase: input.phase,
+      specs: input.specs,
+    });
+
+    this.store.recordVerifications(
+      collected.checks.map((check, idx) => ({
+        verificationId: `${input.attemptId}-${input.phase}-${idx + 1}-${crypto.randomUUID().slice(0, 6)}`,
+        runId: input.runId,
+        sliceId: input.sliceId,
+        attemptId: input.attemptId,
+        phase: input.phase,
+        command: check.command,
+        exitCode: check.exitCode,
+        timedOut: check.timedOut,
+        processSettled: check.processSettled,
+        durationMs: check.durationMs,
+        stdoutExcerpt: check.stdoutExcerpt,
+        stderrExcerpt: check.stderrExcerpt,
+        passed: check.passed,
+      })),
+    );
+
+    if (!collected.allSettled) {
+      this.store.updateRunState({
+        runId: input.runId,
+        status: 'halted_unsettled',
+        haltReason: `${input.phase}_verification_process_unsettled`,
+      });
+      return { kind: 'unsettled' };
+    }
+
+    this.store.setInFlightAttempt(input.runId, null);
+
+    const summaries = toCheckSummaries(collected.checks);
+    const mutatedPaths = input.worktree.getStatusChangedPaths();
+    const treeAfter = input.worktree.getTreeSha('HEAD');
+
+    if (mutatedPaths.length > 0 || treeAfter !== treeBefore) {
+      return {
+        kind: 'mutated',
+        checks: summaries,
+        mutatedPaths: mutatedPaths.length > 0 ? mutatedPaths : ['HEAD'],
+      };
+    }
+
+    if (!collected.allPassed) {
+      return { kind: 'failed', checks: summaries };
+    }
+
+    return { kind: 'passed', checks: summaries };
+  }
+
+  private async runFinalGate(input: {
+    runId: string;
+    worktree: RunWorktreeHandle;
+    contract: TaskContract;
+    lastAttemptId: string;
+    lastAttemptCommitSha: string;
+    finalSlice: SliceDefinition;
+    landToTargetBranch: boolean;
+    targetBranch: string | null;
+  }): Promise<
+    | { kind: 'completed' }
+    | { kind: 'halted' }
+    | { kind: 'jev'; pendingJev: PendingJevRequest }
+  > {
+    const specs = input.contract.finalGateSkipVerification ? [] : input.contract.finalGateCommands;
+    const fgVerify = await this.runVerificationChecks({
+      runId: input.runId,
+      sliceId: input.finalSlice.sliceId,
+      attemptId: input.lastAttemptId,
+      phase: 'final_gate',
+      specs,
+      worktree: input.worktree,
+    });
+
+    if (fgVerify.kind === 'unsettled') {
+      return { kind: 'halted' };
+    }
+
+    if (fgVerify.kind === 'mutated' || fgVerify.kind === 'failed') {
+      this.store.reactivateSliceForFinalGateRecovery(input.runId, input.finalSlice.sliceId);
+      if (fgVerify.kind === 'mutated') {
+        this.store.updateAttemptMutatedPaths(input.lastAttemptId, fgVerify.mutatedPaths);
+      }
+      return {
+        kind: 'jev',
+        pendingJev: {
+          trigger: fgVerify.kind === 'mutated' ? 'verification_mutated_worktree' : 'final_gate_verification_failed',
+          slice: input.finalSlice,
+          attemptId: input.lastAttemptId,
+          attemptCommitSha: input.lastAttemptCommitSha,
+          changedPaths: [],
+          mutatedPaths: fgVerify.kind === 'mutated' ? fgVerify.mutatedPaths : [],
+          verificationChecks: fgVerify.checks,
+          executionError: null,
+          workerSignal: null,
+          rawWorkerMessage: null,
+          contextTokens: null,
+          directive: fgVerify.kind === 'mutated'
+            ? 'Final gate verification mutated worktree files. Inspect and direct the worker to finalize the workspace.'
+            : 'Final gate verification failed. Inspect the worktree and verification output, then direct recovery.',
+        },
+      };
+    }
+
+    const squash = input.worktree.squashCommitsForLanding({
+      commitMessage: `feat(${input.contract.taskId}): ${input.contract.objective}`,
+      landToTargetBranch: input.landToTargetBranch,
+      targetBranch: input.targetBranch,
+    });
+
+    this.store.updateRunState({
+      runId: input.runId,
+      status: 'completed',
+      haltReason: null,
+      finalCommitSha: squash.finalCommitSha,
+      landed: squash.landed,
+      landReason: squash.reason ?? null,
+    });
+
+    return { kind: 'completed' };
+  }
+
+  private async invokeJevWithRetry(input: {
+    runId: string;
+    sliceId: string | null;
+    worktreePath: string;
+    context: RunContext;
+    model: string | null;
+    effort: string | null;
+    signal?: AbortSignal;
+  }): Promise<
+    | { kind: 'decision'; decision: JevDecision }
+    | { kind: 'budget_exceeded'; reason: string }
+    | { kind: 'unavailable'; reason: string }
+  > {
+    let failedAttempts = 0;
+    let lastError = 'jev_judge_unavailable';
+
+    while (true) {
+      const gatewayRes = await this.gateway.invoke(
+        { runId: input.runId, sliceId: input.sliceId },
+        async () => {
+          try {
+            const decision = await this.jevJudge.judge({
+              runId: input.runId,
+              worktreePath: input.worktreePath,
+              context: input.context,
+              model: input.model,
+              effort: input.effort,
+              ...(input.signal ? { signal: input.signal } : {}),
+            });
+            return { ok: true as const, decision };
+          } catch (error) {
+            return {
+              ok: false as const,
+              errorMessage: error instanceof Error ? error.message : String(error),
+            };
+          }
+        },
+      );
+
+      if (!gatewayRes.allowed) {
+        return { kind: 'budget_exceeded', reason: gatewayRes.reason };
+      }
+
+      if (gatewayRes.value.ok) {
+        return { kind: 'decision', decision: gatewayRes.value.decision };
+      }
+
+      failedAttempts += 1;
+      lastError = gatewayRes.value.errorMessage;
+      if (!this.retryPolicy.shouldRetryJudgeCall({ failedAttempts, errorMessage: lastError })) {
+        return { kind: 'unavailable', reason: lastError };
+      }
+    }
+  }
+
+  private async consultJevAndApply(input: {
+    runId: string;
+    worktree: RunWorktreeHandle;
+    request: PendingJevRequest;
+    model: string | null;
+    effort: string | null;
+    signal?: AbortSignal;
+  }): Promise<{ continueLoop: boolean; decision: JevDecision | null }> {
+    const snapshot = this.store.getRunSnapshot(input.runId);
+    if (!snapshot) throw new Error(`run_not_found:${input.runId}`);
+    const run = snapshot.run;
+
+    const jevContext: RunContext = {
+      target: 'jev',
+      contract: run.contract,
+      activeSlice: input.request.slice,
+      completedSliceIds: completedSliceIdsOf(snapshot),
+      startBaselineSha: run.startBaselineSha,
+      verifiedCheckpointSha: run.verifiedCheckpointSha,
+      lastAttemptCommitSha: input.request.attemptCommitSha,
+      contextTokens: input.request.contextTokens,
+      ...(input.request.independentBoundary !== undefined
+        ? { independentBoundary: input.request.independentBoundary }
+        : {}),
+      trigger: input.request.trigger,
+      executionError: input.request.executionError,
+      workerSignal: input.request.workerSignal,
+      rawWorkerMessage: input.request.rawWorkerMessage,
+      changedPaths: input.request.changedPaths,
+      mutatedPaths: input.request.mutatedPaths,
+      verificationChecks: input.request.verificationChecks,
+      conditionalNotes: run.conditionalNotes,
+      directive: input.request.directive,
+    };
+
+    const outcome = await this.invokeJevWithRetry({
+      runId: input.runId,
+      sliceId: input.request.slice?.sliceId ?? null,
+      worktreePath: input.worktree.worktreePath,
+      context: jevContext,
+      model: input.model,
+      effort: input.effort,
+      ...(input.signal ? { signal: input.signal } : {}),
+    });
+
+    if (outcome.kind === 'budget_exceeded') {
+      this.store.updateRunState({
+        runId: input.runId,
+        status: 'halted_budget',
+        haltReason: outcome.reason,
+      });
+      return { continueLoop: false, decision: null };
+    }
+
+    if (outcome.kind === 'unavailable') {
+      // Never fabricate a static restore_checkpoint fallback; preserve worktree and pause cleanly.
+      this.store.updateRunState({
+        runId: input.runId,
+        status: 'paused_judge_unavailable',
+        haltReason: outcome.reason,
+        needsJevOnResume: true,
+      });
+      return { continueLoop: false, decision: null };
+    }
+
+    const decision = outcome.decision;
+    this.store.updateRunState({
+      runId: input.runId,
+      lastJevReport: { trigger: input.request.trigger, decision },
+      needsJevOnResume: false,
+    });
+
+    if (decision.action === 'ask_user') {
+      if (input.request.attemptId) {
+        this.store.updateAttemptJevDecision({
+          attemptId: input.request.attemptId,
+          jevDecision: decision as unknown as Record<string, unknown>,
+          restoreAction: 'none',
+          restoredToSha: null,
+        });
+      }
+      this.store.updateRunState({
+        runId: input.runId,
+        status: 'paused_clarification',
+        haltReason: 'clarification_requested',
+        pendingPrompt: decision.question,
+      });
+      return { continueLoop: false, decision };
+    }
+
+    if (decision.action === 'pause_blocked') {
+      if (input.request.attemptId) {
+        this.store.updateAttemptJevDecision({
+          attemptId: input.request.attemptId,
+          jevDecision: decision as unknown as Record<string, unknown>,
+          restoreAction: 'none',
+          restoredToSha: null,
+        });
+      }
+      this.store.updateRunState({
+        runId: input.runId,
+        status: 'paused_blocked',
+        haltReason: decision.reason,
+      });
+      return { continueLoop: false, decision };
+    }
+
+    const updatedNotes: ConditionalNote[] = decision.note
+      ? [...run.conditionalNotes, decision.note]
+      : [...run.conditionalNotes];
+
+    if (decision.action === 'continue_session') {
+      if (input.request.attemptId) {
+        this.store.updateAttemptJevDecision({
+          attemptId: input.request.attemptId,
+          jevDecision: decision as unknown as Record<string, unknown>,
+          restoreAction: 'keep',
+          restoredToSha: null,
+        });
+      }
+      const nextPrompt = renderRunContext({
+        target: 'worker',
+        contract: run.contract,
+        activeSlice: input.request.slice,
+        completedSliceIds: completedSliceIdsOf(snapshot),
+        startBaselineSha: run.startBaselineSha,
+        verifiedCheckpointSha: run.verifiedCheckpointSha,
+        lastAttemptCommitSha: input.request.attemptCommitSha,
+        contextTokens: input.request.contextTokens,
+        ...(input.request.independentBoundary !== undefined
+          ? { independentBoundary: input.request.independentBoundary }
+          : {}),
+        changedPaths: input.request.changedPaths,
+        mutatedPaths: input.request.mutatedPaths,
+        verificationChecks: input.request.verificationChecks,
+        conditionalNotes: updatedNotes,
+        directive: decision.directive,
+      });
+      this.store.updateRunState({
+        runId: input.runId,
+        conditionalNotes: updatedNotes,
+        pendingPrompt: nextPrompt,
+      });
+      return { continueLoop: true, decision };
+    }
+
+    // decision.action === 'new_session'
+    let restoredToSha: string | null = null;
+    if (decision.workspace === 'restore_checkpoint') {
+      const restored = input.worktree.restoreToCheckpoint();
+      restoredToSha = restored.restoredToSha;
+    }
+
+    if (input.request.attemptId) {
+      this.store.updateAttemptJevDecision({
+        attemptId: input.request.attemptId,
+        jevDecision: decision as unknown as Record<string, unknown>,
+        restoreAction: decision.workspace,
+        restoredToSha,
+      });
+    }
+
+    const nextPrompt = renderRunContext({
+      target: 'worker',
+      contract: run.contract,
+      activeSlice: input.request.slice,
+      completedSliceIds: completedSliceIdsOf(snapshot),
+      startBaselineSha: run.startBaselineSha,
+      verifiedCheckpointSha: run.verifiedCheckpointSha,
+      lastAttemptCommitSha: input.request.attemptCommitSha,
+      contextTokens: input.request.contextTokens,
+      ...(input.request.independentBoundary !== undefined
+        ? { independentBoundary: input.request.independentBoundary }
+        : {}),
+      changedPaths: decision.workspace === 'restore_checkpoint' ? [] : input.request.changedPaths,
+      mutatedPaths: decision.workspace === 'restore_checkpoint' ? [] : input.request.mutatedPaths,
+      verificationChecks: input.request.verificationChecks,
+      conditionalNotes: updatedNotes,
+      directive: decision.directive,
+    });
+
+    this.store.updateRunState({
+      runId: input.runId,
+      activeThreadId: null,
+      conditionalNotes: updatedNotes,
+      pendingPrompt: nextPrompt,
+    });
+
+    return { continueLoop: true, decision };
+  }
+
+  private buildResult(
+    runId: string,
+    workerTurnsExecuted: number,
+    lastJevDecision: JevDecision | null,
+  ): LoopRunResult {
+    const snapshot = this.store.getRunSnapshot(runId);
+    if (!snapshot) throw new Error(`run_not_found:${runId}`);
+    return {
+      runId,
+      status: snapshot.run.status,
+      haltReason: snapshot.run.haltReason,
+      finalCommitSha: snapshot.run.finalCommitSha,
+      landed: snapshot.run.landed,
+      verifiedCheckpointSha: snapshot.run.verifiedCheckpointSha,
+      workerTurnsExecuted,
+      lastJevDecision,
+      snapshot,
+    };
+  }
+}

@@ -1,5 +1,0 @@
-developer_instructions = """
-This project runs under Moon Relay Kernel.
-Use Kernel runtime-state and completion authority when a Kernel command skill is selected or the project track is `kernel`.
-Do not force unselected ordinary Codex tasks into Kernel.
-"""

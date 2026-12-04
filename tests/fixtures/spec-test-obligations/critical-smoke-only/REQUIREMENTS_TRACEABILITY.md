@@ -1,3 +1,0 @@
-# REQUIREMENTS TRACEABILITY
-
-No requirement.

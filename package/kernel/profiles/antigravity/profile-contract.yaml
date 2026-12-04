@@ -1,5 +1,0 @@
-schemaVersion: 1
-productId: moon-relay-kernel
-runtime: antigravity
-runtime: moon-relay-kernel
-managedStaticOnly: true

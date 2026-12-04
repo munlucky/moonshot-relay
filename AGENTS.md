@@ -1,63 +1,35 @@
-# Moonshot Relay Agent TOC
+# Moonshot Relay v2 Agent TOC
 
-Last-Reviewed: 2026-11-24
+Moonshot Relay v2 is a standalone, minimal-scaffolding autonomous execution harness built on:
 
-This repository's canonical source is the tracked root-level harness source, not the local `.claude/`, `.codex/`, or `.qwen/` runtime profiles.
+**`Fact Collection → Jev Judgment Module → Thin Deterministic Orchestrator`**
 
-## Source Boundaries
+## Constitutional Authority
 
-- Kernel/Host canonical code: `src/`; build mapping and dependency authority: `package/source-layout.json`. Run `npm ci` in a clean checkout and edit source, not generated runtime files.
-- Other canonical source (excluding generated outputs): `skills/`, `agents/`, `rules/`, `bin/`, `tools/`, `schemas/`, `templates/`, `tests/`, `docs/public/`, and allowlisted support scripts under `scripts/`.
-- Local runtime profiles: root `.claude/`, `.codex/`, and `.qwen/`. These may contain generated verdicts, local profile output, or installed compatibility files and are not required for a clean source checkout.
-- Shared runtime home: resolve through `MOONSHOT_RELAY_HOME`; default `~/.moonshot-relay`.
+- [docs/SOT.md](./docs/SOT.md) — 최상위 헌법, 책임 분리, 최소 코드 경계, 경량 데이터 계약, Anti-Bloat Gate.
+- [docs/STRATEGY.md](./docs/STRATEGY.md) — 전환 전략, 실행 루프, 모듈 구조 및 마일스톤.
 
-## Runtime Contract
+## Canonical Source Layout
 
-- Installed Claude profile entrypoint: `.claude/CLAUDE.md`.
-- Installed Codex profile entrypoint: `.codex/AGENTS.md`.
-- Installed Qwen profile entrypoint: `.qwen/QWEN.md`.
-- Source checkout entrypoint: this file.
-- Verification contract source: `schemas/verification.contract.yaml`, materialized to profile `verification.contract.yaml`.
+- `src/contracts/` — 작업 계약(`task-contract.ts`), 코딩 워커 최소 신호(`worker-contract.ts`), 교체 가능 예산·재시도·세션 전환 정책(`policy.ts`).
+- `src/workspace/` — 전용 Worktree 격리, 무손실 경로(`git -z`), 시도 커밋 보존, 선택 복원, 트리 해시 일치 스쿼시 및 안전 랜딩(`run-worktree.ts`).
+- `src/adapters/` — Codex App-Server 어댑터 및 읽기 전용 구조화 턴 실행기(`codex-adapter.ts`).
+- `src/core/` — Host 검증 팩트 수집(`fact-collector.ts`), 단일 공통 문맥(`run-context.ts`), 워커·Jev·재시도 공유 예산 경계(`model-gateway.ts`), 태그드 유니온 Jev 판단 모듈(`jev-judge.ts`), 얇은 오케스트레이터(`loop-runner.ts`).
+- `src/storage/` — `node:sqlite` WAL 실행 원장(`run-store.ts`).
+- `src/cli/` — `relay` CLI 진입점(`relay.ts`).
+- `tests/` — 표준 `node --test` 기반 단위·통합·E2E 검증 스위트.
 
-## Default Document Paths
+## Runtime & Build Commands
 
-```yaml
-documentPaths:
-  tasksRoot: ".moonshot-relay/docs/tasks"
-  agreementsRoot: ".moonshot-relay/docs/agreements"
-  guidelinesRoot: "docs/public/guidelines"
-```
+- Node.js `>=24` (built-in `node:sqlite` and `node:test`), standard `tsc` build to `dist/`.
+- Shared runtime state home: `MOONSHOT_RELAY_HOME` (fallback `MOON_RELAY_HOME`, default `~/.moonshot-relay`).
+- Verification commands:
+  - `npm ci`
+  - `npm run typecheck`
+  - `npm run build`
+  - `npm test`
 
-## Project-Local Knowledge Anchors
+## Historical Archives
 
-Projects may declare always-loaded `knowledgeAnchors` in their own `AGENTS.md` to expose durable agreement packages without copying full document bodies into every prompt.
-
-A knowledge anchor is generic metadata, not a Moonshot Relay source entry:
-
-```yaml
-knowledgeAnchors:
-  - id: "PROJECT-SCOPED-STABLE-ID"
-    title: "Short human-readable title"
-    package: ".moonshot-relay/docs/agreements/<package-id>"
-    startHere: ".moonshot-relay/docs/agreements/<package-id>/ARCHITECTURE_BRIEF.md"
-    index: ".moonshot-relay/docs/agreements/README.md"
-    keywords: ["domain", "component", "workflow"]
-    summary: "Compact prompt-safe synopsis."
-    mustConsultFor:
-      - "architecture/planning/implementation condition"
-```
-
-`moonshot-architecture` must inspect applicable project-local anchors before architecture package generation, record which anchors were consulted, and load only the specific referenced agreement documents required for the current scope.
-
-## References
-
-- `README.md`
-- `docs/public/development.md`
-- `docs/public/roadmaps/codebase-first-harness-2026-11-24/STRATEGY.md` — 확정된 Codebase-First 개선 전략 (v3 Freeze)
-- `docs/public/roadmaps/codebase-first-harness-2026-11-24/PLAN.md` — 본 개선 작업의 실행·검증 계약
-- `docs/public/repository-layout.md`
-- `docs/public/installer-usage.md`
-- `docs/public/guidelines/knowledge-repository-ops.md`
-- `docs/public/guidelines/provider-neutral-model-routing.md`
-- `docs/public/guidelines/resumable-session-layer.md`
-- `rules/agents/agent-definition.md`
+- Legacy v1 final snapshot: branch/tag `archive/v1-final` (`9366e322`).
+- Initial v2 M1 prototype: branch/tag `archive/v2-m1-prototype` (`a46fe524`).

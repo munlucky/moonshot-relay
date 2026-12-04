@@ -1,4 +1,0 @@
-# Plan
-
-Fixture task plan.
-

@@ -1,3 +1,0 @@
-# SCENARIO MATRIX
-
-No scenario.

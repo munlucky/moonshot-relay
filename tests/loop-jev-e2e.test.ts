@@ -1,0 +1,367 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { test } from 'node:test';
+import { loadTaskContractFromDir, normalizeTaskContract } from '../src/contracts/task-contract.js';
+import type { WorkerAdapter, WorkerSignal, WorkerTurnOutcome, WorkerTurnRequest } from '../src/contracts/worker-contract.js';
+import type { JevDecision, JevJudge, JevJudgeInput } from '../src/core/jev-judge.js';
+import { LoopRunner } from '../src/core/loop-runner.js';
+import { RunStore } from '../src/storage/run-store.js';
+
+const git = (cwd: string, args: string[]): string => {
+  const res = spawnSync('git', args, { cwd, encoding: 'utf8', windowsHide: true });
+  assert.equal(res.status, 0, res.stderr || res.stdout);
+  return res.stdout.trim();
+};
+
+const safeRm = async (dir: string): Promise<void> => {
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    try {
+      await rm(dir, { recursive: true, force: true });
+      return;
+    } catch (error) {
+      const code = error && typeof error === 'object' && 'code' in error ? String(error.code) : '';
+      if (code === 'EBUSY' && attempt < 4) {
+        await new Promise((resolve) => setTimeout(resolve, 100 * (attempt + 1)));
+        continue;
+      }
+      if (code !== 'EBUSY') throw error;
+    }
+  }
+};
+
+const createTempRepo = async (prefix: string): Promise<string> => {
+  const repoRoot = await mkdtemp(path.join(os.tmpdir(), prefix));
+  git(repoRoot, ['init', '-b', 'main']);
+  git(repoRoot, ['config', 'user.name', 'Relay E2E']);
+  git(repoRoot, ['config', 'user.email', 'relay-e2e@example.invalid']);
+  await mkdir(path.join(repoRoot, 'src'), { recursive: true });
+  await writeFile(path.join(repoRoot, 'src', '.gitkeep'), '');
+  await writeFile(path.join(repoRoot, 'value.txt'), 'base');
+  git(repoRoot, ['add', '.']);
+  git(repoRoot, ['commit', '-m', 'initial']);
+  return repoRoot;
+};
+
+const makeOutcome = (
+  req: WorkerTurnRequest,
+  turnIndex: number,
+  signal: WorkerSignal | null = { status: 'ready', summary: `Ready ${turnIndex}` },
+  overrides: Partial<WorkerTurnOutcome> = {},
+): WorkerTurnOutcome => ({
+  runId: req.runId,
+  threadId: req.resumeThreadId ?? `thread-${turnIndex}`,
+  turnId: `turn-${turnIndex}`,
+  status: 'completed',
+  turnSettled: true,
+  usage: { inputTokens: 400, cachedInputTokens: 50, outputTokens: 100, contextTokens: 12_000 },
+  executionError: null,
+  signalStatus: signal ? 'valid' : 'invalid',
+  signal,
+  rawMessage: signal ? JSON.stringify(signal) : 'Non-JSON worker output',
+  ...overrides,
+});
+
+test('E2E 1: Jev owns slice transition using contextTokens & independentBoundary, then completes and lands', async (t) => {
+  const repoRoot = await createTempRepo('relay-e2e-1-repo-');
+  const contractDir = await mkdtemp(path.join(os.tmpdir(), 'relay-e2e-1-contract-'));
+  const stateDir = await mkdtemp(path.join(os.tmpdir(), 'relay-e2e-1-state-'));
+  const store = new RunStore(path.join(stateDir, 'relay.sqlite'));
+  t.after(async () => {
+    store.close();
+    await safeRm(stateDir);
+    await safeRm(contractDir);
+    await safeRm(repoRoot);
+  });
+
+  await writeFile(path.join(contractDir, 'SOT.md'), [
+    '## Objective',
+    'Implement add and mul helpers',
+    '## Acceptance Criteria',
+    '- add(2, 3) === 5',
+    '- mul(3, 4) === 12',
+  ].join('\n'));
+  await writeFile(path.join(contractDir, 'ExecPlan.md'), [
+    '## Slice 1: slice-add — Add helper',
+    '- objective: Create src/add.mjs',
+    '- independentBoundary: false',
+    '## Slice 2: slice-mul — Multiply helper',
+    '- objective: Create src/mul.mjs',
+    '- independentBoundary: true',
+  ].join('\n'));
+  await writeFile(path.join(contractDir, 'verification-contract.yaml'), [
+    'taskId: math-v2',
+    'slices:',
+    '  slice-add:',
+    '    commands:',
+    '      - node -e "import(\'./src/add.mjs\').then(m => { if (m.add(2,3) !== 5) process.exit(1); })"',
+    '  slice-mul:',
+    '    commands:',
+    '      - node -e "import(\'./src/mul.mjs\').then(m => { if (m.mul(3,4) !== 12) process.exit(1); })"',
+    'finalGate:',
+    '  commands:',
+    '    - node -e "Promise.all([import(\'./src/add.mjs\'), import(\'./src/mul.mjs\')]).then(([a,m]) => { if (a.add(1,2)!==3 || m.mul(2,5)!==10) process.exit(1); })"',
+  ].join('\n'));
+
+  const seenWorkerReqs: WorkerTurnRequest[] = [];
+  const adapter: WorkerAdapter = {
+    async runTurn(req) {
+      seenWorkerReqs.push(req);
+      if (seenWorkerReqs.length === 1) {
+        await writeFile(path.join(req.cwd, 'src', 'add.mjs'), 'export const add = (a, b) => a + b;\n');
+        return makeOutcome(req, 1);
+      }
+      await writeFile(path.join(req.cwd, 'src', 'mul.mjs'), 'export const mul = (a, b) => a * b;\n');
+      return makeOutcome(req, 2);
+    },
+  };
+
+  const seenJevInputs: JevJudgeInput[] = [];
+  const jevJudge: JevJudge = {
+    async judge(input) {
+      seenJevInputs.push(input);
+      assert.equal(input.context.trigger, 'slice_transition');
+      assert.equal(input.context.contextTokens, 12_000);
+      assert.equal(input.context.independentBoundary, true);
+      return {
+        action: 'new_session',
+        workspace: 'keep',
+        directive: 'Start fresh session for independent slice-mul',
+      };
+    },
+  };
+
+  const contract = await loadTaskContractFromDir(contractDir);
+  const runner = new LoopRunner({ store, adapter, jevJudge });
+  const result = await runner.startRun({
+    runId: 'e2e-transition',
+    repoRoot,
+    contract,
+    contractDir,
+    worktreesRoot: path.join(stateDir, 'wt'),
+    landToTargetBranch: true,
+  });
+
+  assert.equal(result.status, 'completed');
+  assert.equal(result.landed, true);
+  assert.equal(seenJevInputs.length, 1);
+  assert.equal(seenWorkerReqs.length, 2);
+  assert.equal(seenWorkerReqs[1]?.resumeThreadId, null, 'Jev selected new_session');
+  // 2 worker turns + 1 Jev slice transition = 3 shared model calls
+  assert.equal(result.snapshot.run.totalModelCalls, 3);
+  assert.equal(existsSync(path.join(repoRoot, 'src', 'add.mjs')), true);
+  assert.equal(existsSync(path.join(repoRoot, 'src', 'mul.mjs')), true);
+});
+
+test('E2E 2: Worker question is triaged by Jev first (self-resolved via continue_session, or escalated to ask_user)', async (t) => {
+  const repoRoot = await createTempRepo('relay-e2e-2-repo-');
+  const stateDir = await mkdtemp(path.join(os.tmpdir(), 'relay-e2e-2-state-'));
+  const store = new RunStore(path.join(stateDir, 'relay.sqlite'));
+  t.after(async () => {
+    store.close();
+    await safeRm(stateDir);
+    await safeRm(repoRoot);
+  });
+
+  const contract = normalizeTaskContract({
+    taskId: 'question-triage',
+    objective: 'Write greeting.txt with hello',
+    slices: [
+      {
+        sliceId: 's1',
+        objective: 'Create greeting.txt',
+        verificationCommands: ['node -e "if (require(\'fs\').readFileSync(\'greeting.txt\',\'utf8\').trim()!==\'hello\') process.exit(1)"'],
+      },
+    ],
+  });
+
+  let turn = 0;
+  const adapter: WorkerAdapter = {
+    async runTurn(req) {
+      turn += 1;
+      if (turn === 1) {
+        return makeOutcome(req, turn, { status: 'question', summary: 'Should greeting.txt contain hello?' });
+      }
+      if (turn === 2) {
+        return makeOutcome(req, turn, { status: 'question', summary: 'Should we also include user custom signature?' });
+      }
+      await writeFile(path.join(req.cwd, 'greeting.txt'), 'hello\n');
+      return makeOutcome(req, turn, { status: 'ready', summary: 'Wrote greeting.txt' });
+    },
+  };
+
+  let jevCall = 0;
+  const jevJudge: JevJudge = {
+    async judge(input) {
+      jevCall += 1;
+      assert.equal(input.context.trigger, 'worker_question');
+      if (jevCall === 1) {
+        // Resolved directly from contract without pausing!
+        return { action: 'continue_session', directive: 'Yes, SOT specifies greeting.txt must contain hello.' };
+      }
+      // Genuine user judgment required
+      return { action: 'ask_user', question: 'Do you want a custom signature in greeting.txt?' };
+    },
+  };
+
+  const runner = new LoopRunner({ store, adapter, jevJudge });
+  const paused = await runner.startRun({
+    runId: 'e2e-question',
+    repoRoot,
+    contract,
+    worktreesRoot: path.join(stateDir, 'wt'),
+  });
+
+  assert.equal(paused.status, 'paused_clarification');
+  assert.equal(paused.workerTurnsExecuted, 2);
+  assert.equal(jevCall, 2);
+
+  const completed = await runner.resumeRun({
+    runId: 'e2e-question',
+    clarificationAnswer: 'No signature, just hello.',
+  });
+  assert.equal(completed.status, 'completed');
+  assert.equal(completed.workerTurnsExecuted, 1);
+});
+
+test('E2E 3: Malformed worker signal, restore_checkpoint after read-only inspection, verification_mutated_worktree, and Jev retry/unavailable pause', async (t) => {
+  const repoRoot = await createTempRepo('relay-e2e-3-repo-');
+  const stateDir = await mkdtemp(path.join(os.tmpdir(), 'relay-e2e-3-state-'));
+  const store = new RunStore(path.join(stateDir, 'relay.sqlite'));
+  t.after(async () => {
+    store.close();
+    await safeRm(stateDir);
+    await safeRm(repoRoot);
+  });
+
+  // Scenario A: verification mutating worktree is NOT auto-committed; Jev directs worker to finalize
+  const mutateCmd = 'node -e "const fs=require(\'fs\'); if(fs.readFileSync(\'value.txt\',\'utf8\')!==\'good\') fs.writeFileSync(\'value.txt\',\'good\')"';
+  const contractMut = normalizeTaskContract({
+    taskId: 'mut-check',
+    objective: 'Set value.txt to good',
+    slices: [{ sliceId: 's1', objective: 'Set value.txt', verificationCommands: [mutateCmd] }],
+  });
+
+  let mutTurn = 0;
+  let sawMutatedTrigger = false;
+  const mutRunner = new LoopRunner({
+    store,
+    adapter: {
+      async runTurn(req) {
+        mutTurn += 1;
+        if (mutTurn === 1) {
+          await writeFile(path.join(req.cwd, 'value.txt'), 'bad');
+          return makeOutcome(req, mutTurn);
+        }
+        // Worker keeps/finalizes the good value and signals ready
+        assert.equal(await readFile(path.join(req.cwd, 'value.txt'), 'utf8'), 'good');
+        return makeOutcome(req, mutTurn);
+      },
+    },
+    jevJudge: {
+      async judge(input) {
+        if (input.context.trigger === 'verification_mutated_worktree') {
+          sawMutatedTrigger = true;
+          assert.deepEqual(input.context.mutatedPaths, ['value.txt']);
+        }
+        return { action: 'continue_session', directive: 'Verification mutated value.txt; finalize and signal ready.' };
+      },
+    },
+  });
+
+  const mutRes = await mutRunner.startRun({
+    runId: 'e2e-mut',
+    repoRoot,
+    contract: contractMut,
+    worktreesRoot: path.join(stateDir, 'wt'),
+  });
+  assert.equal(mutRes.status, 'completed');
+  assert.equal(sawMutatedTrigger, true);
+  assert.equal(mutTurn, 2);
+
+  // Scenario B: Jev inspects intact untracked file before restore_checkpoint, plus transient failure -> paused_judge_unavailable -> resume
+  const contractPivot = normalizeTaskContract({
+    taskId: 'pivot-and-retry',
+    objective: 'Write ok.txt',
+    slices: [
+      {
+        sliceId: 's1',
+        objective: 'Create ok.txt',
+        verificationCommands: ['node -e "if (require(\'fs\').readFileSync(\'ok.txt\',\'utf8\').trim()!==\'ok\') process.exit(1)"'],
+      },
+    ],
+  });
+
+  let pivotTurn = 0;
+  let jevCalls = 0;
+  let sawScratchBeforeRestore = false;
+  let judgeShouldFail = true;
+
+  const pivotAdapter: WorkerAdapter = {
+    async runTurn(req) {
+      pivotTurn += 1;
+      if (pivotTurn === 1) {
+        await writeFile(path.join(req.cwd, 'scratch.tmp'), 'failed-untracked');
+        // Malformed natural-language signal -> attempt commit still preserved!
+        return makeOutcome(req, pivotTurn, null);
+      }
+      assert.equal(existsSync(path.join(req.cwd, 'scratch.tmp')), false, 'restore_checkpoint cleaned scratch.tmp');
+      await writeFile(path.join(req.cwd, 'ok.txt'), 'ok\n');
+      return makeOutcome(req, pivotTurn, { status: 'ready', summary: 'Fixed ok.txt' });
+    },
+  };
+
+  const pivotJudge: JevJudge = {
+    async judge(input): Promise<JevDecision> {
+      jevCalls += 1;
+      if (judgeShouldFail) {
+        throw new Error('transient_judge_503');
+      }
+      sawScratchBeforeRestore = existsSync(path.join(input.worktreePath, 'scratch.tmp'));
+      return {
+        action: 'new_session',
+        workspace: 'restore_checkpoint',
+        directive: 'Clean up scratch.tmp and write ok.txt directly',
+        note: { approach: 'scratch temp', condition: 'malformed output', revisitIf: 'needed' },
+      };
+    },
+  };
+
+  const pivotRunner = new LoopRunner({
+    store,
+    adapter: pivotAdapter,
+    jevJudge: pivotJudge,
+  });
+
+  // Default RetryPolicy retries once -> 2 failed Jev calls -> pauses cleanly WITHOUT restoring!
+  const pausedUnavailable = await pivotRunner.startRun({
+    runId: 'e2e-judge-unavailable',
+    repoRoot,
+    contract: contractPivot,
+    worktreesRoot: path.join(stateDir, 'wt'),
+  });
+  assert.equal(pausedUnavailable.status, 'paused_judge_unavailable');
+  assert.equal(jevCalls, 2);
+  // 1 worker turn + 2 Jev attempts (initial + 1 retry) = 3 shared model calls!
+  assert.equal(pausedUnavailable.snapshot.run.totalModelCalls, 3);
+  assert.equal(
+    existsSync(path.join(pausedUnavailable.snapshot.run.worktreePath, 'scratch.tmp')),
+    true,
+    'Judge unavailability MUST NOT fabricate restore_checkpoint',
+  );
+
+  // Now Jev recovers -> resume re-enters Jev directly, inspects scratch.tmp, restores, and completes!
+  judgeShouldFail = false;
+  const resumed = await pivotRunner.resumeRun({ runId: 'e2e-judge-unavailable' });
+  assert.equal(resumed.status, 'completed');
+  assert.equal(sawScratchBeforeRestore, true);
+  const firstAttemptSha = resumed.snapshot.attempts[0]?.facts.attemptCommitSha;
+  assert.ok(firstAttemptSha);
+  assert.equal(
+    git(resumed.snapshot.run.worktreePath, ['show', `${firstAttemptSha}:scratch.tmp`]),
+    'failed-untracked',
+  );
+});
