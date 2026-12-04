@@ -90,6 +90,9 @@ export const classifyWorkUnitScope = ({ allowedPaths = [], strict = false, } = {
 };
 export const requiresImplementationWorkUnitScope = ({ contract = null, step = null, } = {}) => {
     const source = contract && typeof contract === 'object' ? contract : {};
+    if (source.flags?.provisionalStepScope === true && source.strictBoundedScope !== true) {
+        return false;
+    }
     const declaredSteps = Array.isArray(source.steps) && source.steps.length > 0;
     const durableNonSyntheticStep = Boolean(step
         && step.synthetic !== true

@@ -1,44 +1,54 @@
 # 계획서 한 번으로 구현·수정·검증을 끝내는 실행 계획
 
-2026-12-03 · 기준 커밋 `fabbb8fc` · 구현 전 · [기존 사용 기록과 조사 근거](STRATEGY.md)
+2026-12-04 확정 (v2.2) · 현행 구현 `b4535d1f` · 기존 기능 연결·통합 계획 · [기존 사용 기록과 조사 근거](STRATEGY.md) · [기존 기능 매핑 검수표](LOOP-FUNCTION-REVIEW.md)
 
-사용자는 `moon-relay-kernel next --plan <계획서 파일> --project-root <저장소>`를 한 번 실행한다. **모델은 제품을 개발하고, 포그라운드 CLI Host는 작업을 끝까지 이어가며, Kernel은 요구한 동작이 입증됐는지 판정한다.** 사용자가 받는 결과는 요구사항별로 기대한 동작, 관찰한 결과, 전체 완료 여부다.
+사용자는 `moon-relay-kernel next --plan <계획서 파일> --project-root <저장소>`(또는 `--prompt` / `--doc`)를 한 번 실행한다. **모델은 제품을 개발하고, 포그라운드 CLI Host는 단일 Fresh-Session 루프로 작업을 끝까지 이어가며, Kernel은 요구한 동작이 입증됐는지 판정한다.** 사용자가 받는 결과는 요구사항별로 기대한 동작, 관찰한 결과, 전체 완료 여부다.
 
-## 1. 계획서 한 건이 흘러가는 경로
+## 1. 단일 루프 실행 계약 (`next.action.type` 기준)
 
-| 작업 | 책임자 | 받아서 하는 일 | 다음 담당자에게 넘기는 결과 |
-|---|---|---|---|
-| 계획 접수 | Host → Kernel | Host가 계획서 원문과 현재 작업트리·세션을 연결한다. Kernel이 목표, 인수 조건, 권한, 사용자가 명시한 작업 순서를 기존 Run에 기록한다. | 모델에 전체 목표와 현재 수행할 제품 작업을 전달한다. |
-| 구현과 테스트 | 모델 | 코드를 읽고 구현 방법을 결정한다. 필요한 파일을 수정하고 프로젝트 도구로 테스트·디버깅한다. | Host에 작업 상태와 요약을 돌려준다. |
-| 변경 인계 | Host | 턴이 끝나면 해당 작업의 Git 변경과 실행 결과를 수집하고 검증할 리비전을 확정한다. | 현재 Step·Attempt에 귀속된 결과를 Kernel의 기존 `report` 경로에 전달한다. |
-| 요구별 검증 | Kernel | 각 인수 조건을 실제 동작을 검사하는 프로젝트 시험과 연결한다. 해당 리비전에서 이미 입증한 결과를 재사용하고 남은 검증을 실행한다. | Host에 요구별 기대값·실제값과 다음 행동을 반환한다. |
-| 수정·다음 작업·완료 | Host | `report.next`를 소비한다. `fix`면 같은 스레드에 실패한 동작을 전달하고, `implement`면 다음 작업을 시작한다. `done`이면 결과를 반환한다. | 모델은 곧바로 다음 제품 작업을 받고, 사용자는 Kernel이 판정한 최종 결과를 받는다. |
+새 행동 계약을 신설하지 않고, 기존 Kernel의 `report.next.action.type`([run-loop.ts](../../../../src/kernel/run/run-loop.ts#L412-L485))과 작업 선택 결과 `getExecutableSteps(runId).mode`([work-cursor.ts](../../../../src/kernel/run/work-cursor.ts#L611-L625))를 단일 Host 루프가 그대로 소비한다.
 
-## 2. 구현 순서
+| Kernel `action.type` | Host가 실행하는 기존 기능 | 다음 단계로 넘기는 결과 |
+|---|---|---|
+| `implement` (`mode: 'sequential'`) | `beginAttempt(stepId)` → `model-capsule-view` + 최신 핸드오프 조립 → 새 세션(`thread/start`, 소유자 트리 + `verifyWriterGroupExited`) → Git 변경·`usageReceipt`·증거 매핑 수집 | 현재 Step·Attempt에 귀속된 `controlPlane.report()` 제출 |
+| `implement` (`mode: 'parallel'`) | 기존 `parallel-dispatcher`로 Worktree 병렬 실행·통합 Worktree 수렴 (충돌·통합 시험 실패 시 같은 단일 루프의 `fix` 새 세션으로 귀속) | 통합 리비전의 `controlPlane.report()` 제출 |
+| `fix` | `beginAttempt(stepId)` → 실패 의무·기대값/관찰값·실패 가설을 담은 최신 핸드오프로 새 세션(`thread/start`) 실행 | 수정 리비전의 `controlPlane.report()` 제출 |
+| `review` | 기존 `lifecycle-bridge`의 독립 리뷰 호출 및 정산 | 반환된 `report.next.action` 계속 소비 |
+| `report` / `finalize` | **모델 턴을 열지 않고** Host가 기존 `controlPlane.report()` 정산·finalization 재시도를 직접 수행 (`UNRECOVERABLE_FINALIZATION_STATUSES`면 안내 후 종료) | 모델 운영 호출 0회로 정산 마무리 |
+| `blocked` | 질문·사유(`action.reason`, `action.guidance`)를 사용자에게 반환 (대화형이면 입력 수신, 비대화형이면 Run ID와 함께 대기 종료) | 응답·승인·`waiver` 반영 후 같은 Run·Step 재개 |
+| `done` | 기존 `finalization` 결과와 Trust Authority 요구별 체크리스트 반환 | 최종 납품 완료 |
 
-### ① 설치 CLI에서 계획서를 받아 첫 구현을 시작한다
+- **턴 종료 ≠ 작업 완료**: 모델 출력의 `status`(`turn_done` / `blocked` / `needs_input`)는 해당 턴의 종료 신호일 뿐이며, 전체 작업 완료는 오직 Kernel `report.next.action.type === 'done'`으로만 판정한다.
+- **기존 기능 보존**: 기존 지식 추출기·타입, 승인·`waiver`, 직접 CLI·MCP JSON 호출 호환성은 모두 유지한다.
 
-기존 `next`에 계획서 입력 경로를 연결한다. Host가 원문에 있는 목표·인수 조건·제약을 기존 `ensureRun`에 한 번 전달한다. 단계 구분이 없는 계획서는 저장소 단위 작업 하나로 시작한다. 구현할 파일과 내부 작업 순서는 모델이 결정한다. 사용자가 납품 요구나 검증 환경을 바꾸면 바뀐 내용만 같은 작업에 반영한다. [CLI 진입점](../../../../src/application/kernel-cli/main.ts) · [Kernel 접수](../../../../src/kernel/control-plane.ts)
+## 2. 기존 구현을 연결·통합하는 순서 (Step 1–5)
 
-**첫 산출물**은 계획서를 받은 실제 CLI가 쓰기 턴을 시작해 만든 첫 제품 변경이다. 모델의 첫 도구 호출부터 제품 코드 탐색과 구현에 쓸 수 있어야 한다.
+### ① 요청 접수와 기존 Step Ledger 연결 (`plan-intake` → `ensureRun` → `planRunSteps`)
 
-### ② 모델이 작성하던 운영 보고를 Host의 턴 종료 처리로 옮긴다
+현행 `next --plan`과 `parsePlanToTaskContract`, `bootstrapPlanRun`에 다음을 보완·연결한다.
+- **원문 요구 100% 보존**: 본문과 목록이 섞여도 본문 요구를 누락하지 않고 `NormalizedAcceptance.statement`에 모두 반영한다(별도 `expectedBehavior` 필드 미신설).
+- **통합 입력 및 선택적 질의**: `--plan` 외에 `--prompt` / `--doc`을 지원한다. 사용자 결정이 필요한 고위험 모호성(범위·비가역 결정 등)은 대화형/비대화형과 무관하게 `blocked`로 대기하고 응답 후 동일 Run을 재개한다(`--assume-defaults` 명시 시에만 `[Assumption]` 기록 후 진행).
+- **실제 Step 등록**: 명시된 단계를 Host 메모리(`completedSteps`)가 아닌 기존 `planRunSteps`에 전달한다. 단계 구분이 없으면 단일 작업으로 시작한다. [CLI 진입점](../../../../src/application/kernel-cli/main.ts) · [Kernel 접수](../../../../src/kernel/control-plane.ts) · [Step 계획](../../../../src/kernel/run/step-planner.ts)
 
-모델 출력은 `status`(`ready` 또는 `blocked`), `summary`, `blocker` 세 필드로 줄인다. Host가 턴 시작 때 보관한 Step·Attempt·Capsule 식별자와 리비전에 실제 변경분을 결합한다. 이 시점에 검증할 작업 결과를 고정하고, 이미 관찰한 경로와 명령 결과를 내부 보고에 한 번 사용한다. 기존 CLI·MCP 계약 입력은 해당 호출자의 인터페이스로 유지한다. [모델 출력 어댑터](../../../../src/host/kernel/adapters/codex.ts) · [Host의 변경 수집](../../../../src/host/kernel/host-owned-writable-attempt.ts) · [Kernel의 작업 귀속](../../../../src/kernel/run/work-cursor.ts)
+### ② 단일 Fresh-Session 루프와 공통 결과·사용량 전달 통합
 
-**산출물**은 어떤 작업에서 무엇이 바뀌었고 어떤 명령이 실행됐는지를 담은 Kernel 입력이다. 모델은 Run ID 조회, 경로 복사, 보고서 작성에 도구 호출을 쓰지 않는다.
+- `plan-runner`, `plan-parallel-runner`, `host-worker-sessions`, `loop-handoff`의 중복 진행 루프를 단일 `runHostSessionLoop`로 수렴한다.
+- 단일/순차 작업은 기존 소유자 작업트리 직접 실행 + `verifyWriterGroupExited`를 유지하고, 병렬 트랙에만 기존 `parallel-dispatcher`의 Worktree 격리·통합(`materializeOwnerDelivery`)을 사용한다.
+- `CODEX_PLAN_WORKER_OUTPUT_SCHEMA`의 3필드 출력(`status`, `summary`, `blocker`)을 기준으로 모델의 `changedPaths`·보고서 JSON 재제출을 제거하고, Host가 보관한 `stepId`·`attemptId`·`capsuleId`와 실제 Git 변경을 결합해 `controlPlane.report()`에 전달한다.
+- 모든 새 세션 턴 종료 시 기존 `buildUsageReceipt` → `controlPlane.recordModelUsage`를 호출하고, `model-capsule-view`의 프로젝트 문맥·지식 투영을 새 세션 입력에 연결한다. [모델 출력 어댑터](../../../../src/host/kernel/adapters/codex.ts) · [문맥 투영](../../../../src/host/kernel/model-capsule-view.ts) · [사용량 기록](../../../../src/host/kernel/usage-receipt.ts) · [작업 귀속](../../../../src/kernel/run/work-cursor.ts)
 
-### ③ 검증 결과가 바로 수정 작업이나 완료로 이어지게 한다
+### ③ 요구 원문 ↔ 행동 단언 테스트 ↔ `EvidencePlan` ↔ Kernel 판정 연결
 
-Kernel은 기존 `evidencePlan`과 프로젝트 검증 명령을 사용해 요구별로 어떤 동작이 관찰됐는지 기록한다. 기존 시험이 요구를 다루면 그대로 연결한다. 시험이 필요하면 모델이 제품 작업의 일부로 해당 시험을 작성한다. 저장과 재시작을 함께 단언하는 시험 하나는 두 요구의 증거로 사용할 수 있다. [요구와 검증 명령 연결](../../../../src/kernel/run/obligation-compiler.ts) · [완료 판정](../../../../src/kernel/proof/trust-authority.ts)
+`NativeExecutionObservation`([adapter-dispatch.ts](../../../../src/host/kernel/adapter-dispatch.ts#L20-L26))은 진단용 식별자만 담으므로, **명령 실행 사실**과 **그 명령이 어느 요구(`acceptanceId`)를 입증하는지의 연결**을 명확히 구분한다.
 
-Host는 기존 후속 실행 경로에서 Kernel이 돌려준 다음 행동을 맡는다. 수정이 필요하면 해당 작업의 다음 Attempt에 쓰기 권한을 인계하고 `thread/resume`으로 개발 문맥을 복원한다. 모델이 받는 내용은 재현할 제품 동작, 기대값, 관찰값이다. 수정된 리비전이 들어오면 Kernel이 해당 요구를 다시 검증하고, 필수 동작이 모두 입증되면 완료를 판정한다. [기존 후속 실행](../../../../src/host/kernel/host-worker-sessions.ts) · [Codex 턴 실행](../../../../src/host/kernel/codex-app-server-transport.ts)
+1. **기존 시험 우선 재사용**: 접수·명령 탐색 시 기존 프로젝트 시험이 커버하는 요구(예: 기존 명령 호환, 리팩토링 회귀)는 해당 `commandRef`를 `evidencePlan`에 바로 연결한다. 소스 변경만으로 무조건 신규 행동 시험을 강제하지 않는다.
+2. **요구–테스트 관계 설명과 Host 매핑**: 기존 시험이 부족한 행동 요구(예: 재시작 후 설정 유지)는 모델이 제품 작업의 일부로 해당 동작을 단언하는 테스트를 작성하고, 요구와 그 테스트의 관계를 설명한다. Host는 그 관계와 **실제 테스트 내용**을 바탕으로 실행 가능한 `commandRef`를 연결해 기존 `report.evidencePlans`([task-contract.ts](../../../../src/kernel/task/task-contract.ts#L324-L369))로 전달한다. Git 변경과 명령 카탈로그는 파일·실행 명령 확인에만 사용하며, 그 자체를 요구 충족의 근거로 삼지 않는다.
+3. **Kernel 실행·판정 및 예외 완료**: 최종 실행과 기대값/관찰값 기록은 Kernel(`executeTrustedProof` + `TrustAuthority`)이 수행한다. 폐쇄망·외부 환경 부재 등으로 실행 불가능한 요구는 신규 상태·권한을 만들지 않고 기존 [trust-authority.ts](../../../../src/kernel/proof/trust-authority.ts#L478)의 `waiver` + `approvalReceipt` + `degraded` 경로에 매핑한다.
+4. **사용자 라이브 체크리스트 표시**: `plan-runner`의 독자 판정(`buildRequirementOutcomes`)을 제거하고, Trust Authority의 요구별 판정(요구 원문 · `verified`/`failed`/`unverified`/`waived` · 실행 명령 및 관찰 결과 · 리비전)을 매 루프와 최종 결과에 표시한다.
 
-**산출물**은 한 번의 사용자 요청 안에서 이어진 구현 → 검증 → 수정 → 재검증 → 완료 기록이다.
+### ④ 실제 한 건 완주 검증 후 대체된 중복 조정 코드 삭제
 
-### ④ 같은 흐름을 명시적 순차·병렬 작업에 적용한다
-
-단일 작업을 완주한 뒤 적용한다. 순차 계획에서는 Host가 앞 단계의 변경과 검증 결과를 다음 단계의 새 스레드에 전달한다. 병렬 계획에서는 각 작업을 독립 Git 작업트리에서 수행하고, Host가 결과를 통합 작업트리에 모은다. 통합된 제품에서 수정할 부분은 양쪽 변경과 시험 결과를 볼 수 있는 세션이 맡는다. Kernel은 통합된 리비전의 사용자 동작으로 전체 완료를 판정한다. [순차 작업 인계](../../../../src/host/kernel/loop-handoff.ts) · [병렬 결과 통합](../../../../src/host/kernel/parallel-dispatcher.ts)
+- §4의 CLI 저장·재시작·호환성 과제와 결함 주입→자동 `fix`→완료 대조 실행을 실제 모델로 완주한 뒤, 단일 루프로 완전히 대체되어 호출자가 사라진 중복 코드(`plan-runner` 순차 pre-loop·`activeThreadId` 재개·`buildRequirementOutcomes`, `plan-parallel-runner` 독자 통합 루프, `host-worker-sessions`의 `continueJob` 중복 루프)만 안전하게 삭제하고 [Kernel 스킬](../../../../skills/moon-relay-kernel/SKILL.md) 안내를 갱신한다.
 
 ## 3. 실제 운영 호출 24건의 책임 이관
 
@@ -69,3 +79,38 @@ Host는 기존 후속 실행 경로에서 Kernel이 돌려준 다음 행동을 �
 | 개발 연속성 | 같은 계획서의 대조 실행에서 값을 메모리에만 저장하는 구현을 사용한다. B의 실제 출력이 기대값과 다르면 Kernel이 그 요구를 미충족으로 돌려준다. Host가 같은 작업의 수정을 시작하고, 새 프로세스 조회와 필요한 회귀 시험이 통과한 리비전에서 `done`을 받는다. |
 
 **채택 기준**은 계획서 1회 전달, 사용자의 추가 진행 지시 0회, 모델의 Kernel 운영 작업 0회, 요구별 실행 증거와 Kernel 완료 판정이다. 실제 Host의 턴·도구 기록에서 이를 확인한다. 생산성 비교에는 같은 계획서·초기 트리·모델 설정·권한에서 측정한 총 도구 호출, 모델 턴, 토큰, 실행 시간을 사용한다.
+
+## 5. 기존 새 세션·핸드오프 기능을 공통 루프에 연결
+
+기존 [loop-handoff.ts](../../../../src/host/kernel/loop-handoff.ts)는 `saveKernelLoopHandoff`로 작업 상태·증거·다음 작업을 문서화하고, `continueKernelCodexLoop`에서 `fresh: true`로 후속 세션을 시작한다. [MCP 보고 경로](../../../../src/kernel/bridge/mcp.ts)는 보고 정산과 현재 턴 종료 후 이 기능을 호출하도록 이미 연결돼 있다.
+
+현재 저장 조건은 완료된 Step에서 다음 구현 Step으로 넘어가는 경계다. 후속 턴 실행은 읽기 전용으로 구성돼 있다. 새 `plan-runner`는 이 경로를 사용하지 않고 자체 인계와 동일 스레드 수정 재개를 구현했다. 이번 작업은 기존 핸드오프 생성·새 세션 실행을 공통 Host 루프로 통합하고, 동일 작업 수정과 통합 수정의 경계에도 적용하며 실제 쓰기 실행을 연결하는 것이다.
+
+2026-12-04 적용 원칙. 하나의 루프는 새 모델 세션에서 작업 수행 → Host의 결과 수집 → Kernel의 완료 판정까지다. 남은 작업이 있으면 Host가 핸드오프를 갱신하고 다음 새 세션을 시작한다. 같은 작업의 수정, 다음 순차 단계, 병렬 결과의 통합 수정에도 이 원칙을 적용한다. 한 루프 내부에서는 모델이 여러 도구 호출로 구현·디버깅을 수행한다.
+
+Host는 매 루프마다 `thread/start`로 새 세션을 만들고 요청 원문, 요청별 완료 기준 목록, 최신 핸드오프, 해당 작업에 필요한 프로젝트 지식을 입력한다. Run과 작업트리의 진행은 지속하며 각 루프의 실행은 별도 Attempt로 기록한다.
+
+핸드오프에는 현재 리비전과 관련 변경, 충족된 완료 기준과 증거 참조, 남은 기준, 실패한 시험의 기대값과 관찰값, 다음 수행 작업, 개발자가 내린 중요한 판단을 담는다. 확정된 사실과 아직 확인할 가설을 명시한다. Host가 Git·실행·Kernel 상태에서 사실을 채우고 모델은 Host가 관찰할 수 없는 설계 이유만 보충한다. 기존 핸드오프 문서를 각 경계의 최신 상태로 갱신하고 다음 세션에는 최신 상태에 필요한 내용을 전달한다.
+
+인수 실행에서는 각 루프의 세션 ID가 달라지는지, 새 세션 입력에 해당 요청과 최신 완료 기준·핸드오프가 포함되는지, 이전 대화 이력의 자동 재개 없이 남은 작업을 수행하는지 확인한다. 핸드오프의 완료 표시는 Kernel의 실제 판정과 증거에서 생성한다. 핸드오프 크기나 캐시 히트율은 사전 통과 조건으로 강제하지 않고 실측 `usageReceipt`를 바탕으로 조정한다.
+
+### 함께 적용하는 경량 최적화 (새 시스템 미추가)
+
+- **실패 가설 기록(Dead-End Journal) + 정체 감지**: 핸드오프에 직전 Attempt의 실패 오류 시그니처와 시도 요약을 포함해 새 세션이 같은 실패를 반복하지 않게 한다. 기존 `detectStepStagnation`([work-cursor.ts](../../../../src/kernel/run/work-cursor.ts#L629))이 정체를 감지하면 경고 또는 `blocked`로 전환한다.
+- **프롬프트 프리픽스 바이트 안정성**: `attemptId`·`sessionId`·타임스탬프·핸드오프 등 가변 정보는 동적 테일로 격리하고, Attempt 간 정적 프리픽스 일치를 단위 테스트 1건으로 보호한다.
+- **기존 테스트 훼손 경량 Diff 신호**: Host가 수집하는 Git diff에서 기존 테스트 파일의 `.skip` 추가·단언 삭제를 경량 검사(<5ms, LLM 호출 0회)로 포착해 경고한다.
+- **실제 진입점 행동 테스트 지시**: 신규 행동 테스트 작성 시 핵심 저장소·프로세스 재시작 경계를 Mock으로 우회하지 않고 실제 진입점으로 단언하도록 개발 턴 지시에 반영한다.
+
+## 6. 완료 기준 목록의 기존 기능 매핑 및 후속 로드맵 분리
+
+Kernel의 Task Contract에는 `acceptance`와 `evidencePlan`이 있고, `applyEvidencePlans`와 `report.evidencePlans`를 통해 검증 계획을 보완할 수 있다. `obligation-compiler`는 이를 검증 의무로 연결하고 `trust-authority`가 증거의 현재 유효성과 요구 충족을 판정한다. 요청별 완료 기준 목록은 이 데이터를 사람이 읽을 수 있게 보여주는 형태로 구현한다. [기존 계약과 증거 계획 갱신](../../../../src/kernel/task/task-contract.ts)
+
+전체 기능별 기존 구현, 새 계획서 경로의 연결 상태, 실제 수정 범위는 [기능 매핑 검수표](LOOP-FUNCTION-REVIEW.md)에 정리했다. 본 문서의 인수 항목은 실제 동작을 확인할 기준이며 구현 완료의 증거는 아니다.
+
+### 이번 작업 범위 밖 (별도 후속 로드맵)
+
+실제 한 건 완주와 대체된 중복 코드 정리가 끝난 뒤 별도 계획으로 진행한다.
+1. 멀티 프로바이더(Claude·Gemini) 어댑터의 동일 단일 루프 편입
+2. 근거 기반 Kernel 코어(`control-plane`·`state-store`) 분해 및 지식 서브시스템 생산자·소비자 매핑 후 정리
+3. Raw Trace Lake + `improvement-pair` 기반 자가진화(파라미터 카나리·코드 자동 PR) 플랫폼
+4. On-Demand 외부 벤치마크(동일 모델 기준 오픈소스 하네스 A/B 비교) 프로토콜 실행

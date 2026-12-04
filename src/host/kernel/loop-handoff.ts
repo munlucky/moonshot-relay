@@ -24,7 +24,21 @@ export type KernelCodexLoopHost = {
   prepareTurn(next: RecordValue): LoopTurn;
   onContinuation?(event: { runId: string; stepId: string; result: LoopContinuation }): void;
 };
-type Notes = { decisions?: string[]; rejectedApproaches?: string[]; remainingRisks?: string[] };
+export type LoopDeadEndEntry = {
+  attemptNumber?: number;
+  attemptId?: string;
+  stepId?: string;
+  errorSignature: string;
+  summary: string;
+  expected?: string | null;
+  observed?: string | null;
+};
+type Notes = {
+  decisions?: string[];
+  rejectedApproaches?: string[];
+  remainingRisks?: string[];
+  deadEnds?: readonly LoopDeadEndEntry[];
+};
 const record = (value: unknown): RecordValue =>
   value && typeof value === 'object' && !Array.isArray(value) ? value as RecordValue : {};
 const records = (value: unknown) => Array.isArray(value) ? value.map(record) : [];
@@ -33,12 +47,17 @@ const deferred = (reason: string) => ({ status: 'deferred' as const, reason });
 const inFlight = new Set<string>();
 const consumed = new WeakMap<CodexAppServerTransport, string>();
 
-async function observe(controlPlane: ControlPlane, runId: string) {
+async function observe(
+  controlPlane: ControlPlane,
+  runId: string,
+  { allowFailedStep = false }: { allowFailedStep?: boolean } = {},
+) {
   const status = await controlPlane.status(runId);
   if (!status || !('run' in status)) return null;
   const { run, workAuthority, trustAuthority } = status;
   const step = workAuthority?.currentWorkUnit;
-  if (run.status !== 'active' || !run.workspaceId || !step || step.state !== 'ready'
+  const stepExecutable = Boolean(step && (step.state === 'ready' || (allowFailedStep && step.state === 'failed')));
+  if (run.status !== 'active' || !run.workspaceId || !step || !stepExecutable
     || !run.ownerBindingId || run.ownerBindingId !== controlPlane.getRunOwnerBindingId(runId)) return null;
   const lease = controlPlane.stateStore.getLease(runId);
   if ((lease && Date.parse(lease.expiresAt) > Date.now())
@@ -92,6 +111,7 @@ function handoffContext(markdown: string, { file, digest }: { file: string; dige
     + `reports/loop-handoffs/${path.basename(file)} (digest ${digest}).`;
   for (const [heading, newestFirst] of [
     ['## Next work', false],
+    ['## Failed hypotheses / Dead-End Journal (advisory)', true],
     ['## Decision history (advisory)', true],
     ['## Remaining risks (advisory)', false],
     ['## Settled work', true],
@@ -118,29 +138,71 @@ async function readArtifact(file: string) {
   return { lineage, identity, digest, markdown };
 }
 
+const deadEndEnd = '\n<!-- End of dead-end journal -->\n';
+
+const formatDeadEndLine = (entry: LoopDeadEndEntry): string => {
+  const parts = [
+    entry.attemptNumber ? `attempt #${entry.attemptNumber}` : null,
+    entry.stepId ? `step=${entry.stepId}` : null,
+    `error=${entry.errorSignature}`,
+    `tried=${entry.summary}`,
+    entry.expected ? `expected=${entry.expected}` : null,
+    entry.observed ? `observed=${entry.observed}` : null,
+  ].filter(Boolean);
+  return `Dead-End — ${parts.join(' | ')}`;
+};
+
 // The existing Report owns settlement and the continuation. The file only
 // carries context, including claims supplied separately by the model or operator.
 export async function saveKernelLoopHandoff({
-  controlPlane, runtimeHome, runId, report, summary, notes,
+  controlPlane,
+  runtimeHome,
+  runId,
+  report,
+  summary,
+  notes,
+  boundaryMode = 'step-transition',
 }: {
-  controlPlane: ControlPlane; runtimeHome: string; runId: string;
-  report: Report | RecordValue; summary?: unknown; notes?: Notes;
+  controlPlane: ControlPlane;
+  runtimeHome: string;
+  runId: string;
+  report: Report | RecordValue;
+  summary?: unknown;
+  notes?: Notes;
+  boundaryMode?: 'step-transition' | 'any-continuation';
 }) {
   const result = record(report);
   const prior = record(result.step);
   const next = record(result.next);
   const action = record(next.action);
   const nextStep = record(action.step);
-  if (result.runId !== runId || result.idempotentReplay || prior.state !== 'passed'
-    || action.type !== 'implement' || prior.stepId === nextStep.stepId) {
+  const actionType = String(action.type || '');
+  const anyContinuation = boundaryMode === 'any-continuation';
+
+  if (result.runId !== runId || result.idempotentReplay) {
     return { handoff: deferred('no_settled_loop_boundary') };
   }
-  const state = await observe(controlPlane, runId).catch(() => null);
-  if (!state || state.step.stepId !== nextStep.stepId
-    || typeof prior.stepId !== 'string' || !state.workAuthority.progress.completedWorkUnitIds.includes(prior.stepId)
-    || state.snapshot.mutationRevision !== record(record(next.workAuthority).run).mutationRevision
-    || state.snapshot.contractRevision !== record(record(next.workAuthority).task).contractRevision
-    || state.snapshot.planRevision !== record(record(next.workAuthority).run).planRevision) {
+  if (!anyContinuation) {
+    if (prior.state !== 'passed' || actionType !== 'implement' || prior.stepId === nextStep.stepId) {
+      return { handoff: deferred('no_settled_loop_boundary') };
+    }
+  } else if (!['implement', 'fix', 'review'].includes(actionType)) {
+    return { handoff: deferred('no_settled_loop_boundary') };
+  }
+
+  const state = await observe(controlPlane, runId, { allowFailedStep: anyContinuation }).catch(() => null);
+  if (!state) {
+    return { handoff: deferred('loop_boundary_changed') };
+  }
+  if (!anyContinuation) {
+    if (state.step.stepId !== nextStep.stepId
+      || typeof prior.stepId !== 'string' || !state.workAuthority.progress.completedWorkUnitIds.includes(prior.stepId)
+      || state.snapshot.mutationRevision !== record(record(next.workAuthority).run).mutationRevision
+      || state.snapshot.contractRevision !== record(record(next.workAuthority).task).contractRevision
+      || state.snapshot.planRevision !== record(record(next.workAuthority).run).planRevision) {
+      return { handoff: deferred('loop_boundary_changed') };
+    }
+  } else if (nextStep.stepId && state.step.stepId !== nextStep.stepId) {
     return { handoff: deferred('loop_boundary_changed') };
   }
   const lineage = hash(JSON.stringify([runId, state.run.projectId, state.run.worktreeId]));
@@ -164,6 +226,21 @@ export async function saveKernelLoopHandoff({
       history.delete(note);
       history.add(note);
     }
+    const previousDeadEndBlock = previous?.markdown.includes('## Failed hypotheses / Dead-End Journal (advisory)')
+      ? previous.markdown
+          .split('## Failed hypotheses / Dead-End Journal (advisory)\n')[1]
+          ?.split(deadEndEnd.trim(), 1)[0]
+          ?.split('\n')
+          .filter((line) => line.startsWith('- Dead-End — ')) ?? []
+      : [];
+    const deadEndHistory = new Set(previousDeadEndBlock);
+    const newDeadEnds = Array.isArray(notes?.deadEnds)
+      ? notes.deadEnds.filter((entry) => entry && entry.errorSignature && entry.summary).map(formatDeadEndLine)
+      : [];
+    for (const line of newDeadEnds.length ? list(newDeadEnds, '').split('\n') : []) {
+      deadEndHistory.delete(line);
+      deadEndHistory.add(line);
+    }
     const trust = record(state.trustAuthority?.evidence);
     const evidence = [...records(trust.hard), ...records(trust.review)].map(item =>
       `${item.obligationId} · ${item.status} · ${item.commandRef ?? 'no command'} · ${item.evidenceDigest ?? item.receiptId ?? 'no receipt'} · ${record(item.freshness).status ?? 'freshness unavailable'}`);
@@ -173,6 +250,9 @@ export async function saveKernelLoopHandoff({
       '# Kernel loop handoff\n\n## Decision history (advisory)',
       [...history].join('\n') || '- No decisions recorded.',
       noteEnd.trim(),
+      '## Failed hypotheses / Dead-End Journal (advisory)',
+      [...deadEndHistory].join('\n') || '- No failed hypotheses recorded.',
+      deadEndEnd.trim(),
       '## Task',
       list([state.run.objective], ''),
       list(state.run.acceptanceCriteria, 'No criteria recorded.'),
@@ -198,10 +278,34 @@ export async function saveKernelLoopHandoff({
     const digest = hash(lineage + identity + markdown);
     await atomicWriteText(file, `<!-- Kernel loop handoff v1 ${lineage} ${identity} ${digest} -->\n${markdown}`);
     const saved = { ...boundary, digest };
-    return { boundary: saved, handoff: { ...saved, status: 'saved' as const } };
+    const context = handoffContext(markdown, { file, digest });
+    return { boundary: saved, handoff: { ...saved, status: 'saved' as const }, context, markdown };
   } catch {
     return { boundary, handoff: deferred('handoff_save_failed') };
   }
+}
+
+export async function readLatestKernelLoopHandoff({
+  controlPlane,
+  runtimeHome,
+  runId,
+}: {
+  controlPlane: ControlPlane;
+  runtimeHome: string;
+  runId: string;
+}): Promise<{ file: string; digest: string; context: string; markdown: string } | null> {
+  const run = await controlPlane.getRun(runId);
+  if (!run?.projectId || !run.worktreeId) return null;
+  const lineage = hash(JSON.stringify([runId, run.projectId, run.worktreeId]));
+  const file = path.join(runtimeHome, 'reports', 'loop-handoffs', `${lineage}.md`);
+  const artifact = await readArtifact(file).catch(() => null);
+  if (!artifact || artifact.lineage !== lineage) return null;
+  return {
+    file,
+    digest: artifact.digest,
+    context: handoffContext(artifact.markdown, { file, digest: artifact.digest }),
+    markdown: artifact.markdown,
+  };
 }
 
 // The owning Host uses the same assembly for its first turn and its continuation.

@@ -23,6 +23,7 @@ export interface WorkScopeContract {
   steps?: unknown[];
   strictBoundedScope?: boolean;
   allowedPaths?: unknown;
+  flags?: Record<string, unknown>;
 }
 
 export type WorkUnitScopeState = 'invalid' | 'missing' | 'workspace-wide' | 'provisional' | 'bounded';
@@ -138,6 +139,9 @@ export const requiresImplementationWorkUnitScope = ({
   step = null,
 }: WorkScopeInput = {}) => {
   const source: WorkScopeContract = contract && typeof contract === 'object' ? contract : {};
+  if (source.flags?.provisionalStepScope === true && source.strictBoundedScope !== true) {
+    return false;
+  }
   const declaredSteps = Array.isArray(source.steps) && source.steps.length > 0;
   const durableNonSyntheticStep = Boolean(
     step

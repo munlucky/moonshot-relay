@@ -269,11 +269,12 @@ export const CODEX_WORKER_OUTPUT_SCHEMA = Object.freeze({
 
 // Minimal 3-field exit schema for Host-managed plan execution (`kernel next --plan`).
 // The Host observes Git changes and verification commands directly, so the model
-// reports only readiness/blocking intent and a concise human summary.
+// reports only turn-exit intent (`turn_done`, `blocked`, `needs_input`; `ready`
+// accepted as a legacy alias for `turn_done`) and a concise human summary.
 export const CODEX_PLAN_WORKER_OUTPUT_SCHEMA = Object.freeze({
   type: 'object',
   properties: {
-    status: { type: 'string', enum: ['ready', 'blocked'] },
+    status: { type: 'string', enum: ['turn_done', 'blocked', 'needs_input', 'ready'] },
     summary: { type: 'string' },
     blocker: { type: ['string', 'null'] },
   },
@@ -281,11 +282,17 @@ export const CODEX_PLAN_WORKER_OUTPUT_SCHEMA = Object.freeze({
   additionalProperties: false,
 });
 
+export type PlanWorkerTurnStatus = 'turn_done' | 'blocked' | 'needs_input' | 'ready';
+
 export interface PlanWorkerOutput {
-  status: 'ready' | 'blocked';
+  status: PlanWorkerTurnStatus;
   summary: string;
   blocker: string | null;
 }
+
+export const isPlanWorkerTurnDone = (status: PlanWorkerTurnStatus): boolean => (
+  status === 'turn_done' || status === 'ready'
+);
 
 export const parsePlanWorkerOutput = (
   raw: string | null | undefined,
@@ -310,16 +317,16 @@ export const parsePlanWorkerOutput = (
   const status = candidate.status;
   const summary = candidate.summary;
   const blocker = candidate.blocker;
-  if ((status !== 'ready' && status !== 'blocked')
+  if ((status !== 'turn_done' && status !== 'ready' && status !== 'blocked' && status !== 'needs_input')
     || typeof summary !== 'string'
     || !summary.trim()
     || (blocker !== null && typeof blocker !== 'string')) {
     return { ok: false, failureCode: 'host_worker_report_invalid' };
   }
-  if (status === 'ready' && blocker !== null && blocker.trim().length > 0) {
+  if ((status === 'turn_done' || status === 'ready') && blocker !== null && blocker.trim().length > 0) {
     return { ok: false, failureCode: 'host_worker_report_invalid' };
   }
-  if (status === 'blocked' && (!blocker || !blocker.trim())) {
+  if ((status === 'blocked' || status === 'needs_input') && (!blocker || !blocker.trim())) {
     return { ok: false, failureCode: 'host_worker_blocker_reason_missing' };
   }
   return {

@@ -21,6 +21,7 @@ interface KernelCliDependencies {
   spawnSync?: typeof nodeSpawnSync;
   readJsonFile?: (file: string) => Promise<unknown>;
   readTextFile?: (file: string) => Promise<string>;
+  promptUser?: ((question: string) => Promise<string | null>) | null;
   planTransportOptions?: CodexAppServerTransportOptions;
   managedRuntimeHome?: string;
 }
@@ -100,6 +101,7 @@ export async function main(
     managedRuntimeHome,
     readJsonFile,
     readTextFile,
+    ...(deps.promptUser ? { promptUser: deps.promptUser } : {}),
     ...(deps.planTransportOptions ? { planTransportOptions: deps.planTransportOptions } : {}),
     emitOutput: stdout,
     emitError: stderr,

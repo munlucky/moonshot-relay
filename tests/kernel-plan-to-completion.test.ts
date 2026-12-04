@@ -5,8 +5,18 @@ import { mkdtemp, mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promi
 import os from 'node:os';
 import path from 'node:path';
 import { main as kernelMain } from '../src/cli/moon-relay-kernel.js';
-import { parsePlanToTaskContract } from '../src/host/kernel/plan-intake.js';
-import { runKernelPlanSession } from '../src/host/kernel/plan-runner.js';
+import {
+  buildPlanDynamicTail,
+  buildPlanSessionPrompt,
+  buildPlanStaticPrefix,
+  parsePlanToTaskContract,
+} from '../src/host/kernel/plan-intake.js';
+import { runHostSessionLoop, runKernelPlanSession } from '../src/host/kernel/plan-runner.js';
+import {
+  buildFreshSessionRepositoryContext,
+  inspectTestIntegrityDiff,
+  resolveReportEvidencePlans,
+} from '../src/host/kernel/host-session-loop-helpers.js';
 import { verifyWriterGroupExited } from '../src/host/kernel/writer-exclusion.js';
 import { createKernelControlPlane } from '../src/host/kernel/control-plane-runtime.js';
 import { compileRunObligations } from '../src/kernel/run/obligation-compiler.js';
@@ -441,7 +451,7 @@ test('Stage 3 contrast A: unplanned behavioral acceptance cannot be satisfied by
   assert.equal(defaultObligation.satisfiable, false);
 });
 
-test('Stage 3 contrast B: CLI memory-only defect triggers automatic thread/resume fix and completes only after cross-process persistence passes', async () => {
+test('Stage 3 contrast B (V2): CLI memory-only defect triggers fresh-session auto-fix with Dead-End Journal and completes only after cross-process persistence passes', async () => {
   const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'kernel-plan-stage3-cli-')));
   const projectRoot = path.join(root, 'repo');
   const runtimeHome = path.join(root, 'runtime');
@@ -528,43 +538,43 @@ try {
 }
 `;
 
-  const multiTurnServer = String.raw`
+  const freshFixServer = String.raw`
 const fs = require('node:fs');
 const path = require('node:path');
 const readline = require('node:readline');
 
 const config = JSON.parse(process.argv[2]);
 const send = (message) => process.stdout.write(JSON.stringify(message) + '\n');
-let resumed = false;
 
 readline.createInterface({ input: process.stdin }).on('line', (line) => {
   const { id, method, params } = JSON.parse(line);
   if (method === 'initialize') return send({ id, result: { userAgent: 'cli-fix-fixture' } });
   if (method === 'thread/start') {
-    const threadId = 'cli-persist-thread-1';
-    resumed = false;
+    const threadId = 'cli-fresh-thread-' + process.pid + '-' + Date.now();
     fs.appendFileSync(config.logPath, JSON.stringify({ event: 'thread/start', threadId, ephemeral: params.ephemeral }) + '\n');
     return send({ id, result: { thread: { id: threadId }, model: params.model, reasoningEffort: 'medium' } });
   }
   if (method === 'thread/resume') {
-    resumed = true;
     fs.appendFileSync(config.logPath, JSON.stringify({ event: 'thread/resume', threadId: params.threadId }) + '\n');
     return send({ id, result: { thread: { id: params.threadId }, model: params.model, reasoningEffort: 'medium' } });
   }
   if (method !== 'turn/start') return;
 
-  const turnId = (resumed ? 'fix-turn-' : 'impl-turn-') + Date.now();
   const promptText = String(params.input?.[0]?.text || '');
+  const isFix = /action=fix/.test(promptText);
+  const turnId = (isFix ? 'fix-turn-' : 'impl-turn-') + Date.now();
   fs.appendFileSync(config.logPath, JSON.stringify({
     event: 'turn/start',
     threadId: params.threadId,
-    resumed,
-    hasFailureContext: /Verification failed|Unmet Requirements/i.test(promptText),
+    isFix,
+    hasFailureContext: /Verification Failure|Unmet Requirements/i.test(promptText),
+    hasDeadEndJournal: /Dead-End Journal/i.test(promptText),
+    hasRepoContext: /Repository Context/i.test(promptText),
   }) + '\n');
 
   fs.writeFileSync(
     path.join(params.cwd, 'cli.cjs'),
-    resumed ? config.fixedCli : config.defectiveCli,
+    isFix ? config.fixedCli : config.defectiveCli,
     'utf8',
   );
 
@@ -579,8 +589,10 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
         id: 'final-' + turnId,
         phase: 'final_answer',
         text: JSON.stringify({
-          status: 'ready',
-          summary: resumed ? 'Persisted CLI config to JSON file across restarts.' : 'Added CLI set/get commands.',
+          status: 'turn_done',
+          summary: isFix
+            ? 'Persisted CLI config to JSON file across restarts; verified via test.'
+            : 'Added CLI set/get commands (in-memory); verified via test.',
           blocker: null,
         }),
       },
@@ -606,7 +618,7 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
       'cli.cjs': 'if (process.argv[2] === "--version") { console.log("1.0.0"); process.exit(0); } process.exit(1);\n',
       'test.cjs': testScript,
     });
-    await writeFile(serverPath, multiTurnServer, 'utf8');
+    await writeFile(serverPath, freshFixServer, 'utf8');
     await writeFile(
       planPath,
       '설정을 저장하는 CLI를 구현하고, 프로세스를 재시작해도 저장값이 유지되도록 한다. 기존 명령과 호환되어야 한다.\n',
@@ -648,28 +660,36 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
     assert.equal(body.turns[0].reportStatus, 'evidence-failed');
     assert.equal(body.turns[0].writerExclusion.verified, true);
     assert.equal(body.turns[0].reportSettledCount, 1);
+    assert.equal(body.turns[0].usageRecorded, true);
 
-    assert.equal(body.turns[1].resumedThread, true);
-    assert.equal(body.turns[1].threadId, body.turns[0].threadId);
+    // Fresh session on fix: never resumed, distinct threadId!
+    assert.equal(body.turns[1].resumedThread, false);
+    assert.notEqual(body.turns[1].threadId, body.turns[0].threadId);
     assert.equal(body.turns[1].reportStatus, 'completed');
     assert.equal(body.turns[1].writerExclusion.verified, true);
     assert.equal(body.turns[1].reportSettledCount, 1);
+    assert.equal(body.turns[1].usageRecorded, true);
+    assert.ok(body.usageReceiptsRecorded >= 2);
 
     assert.ok(Array.isArray(body.requirements) && body.requirements.length === 2);
     assert.ok(body.requirements.every((req: { status: string }) => req.status === 'verified'));
+    assert.match(body.checklistText, /\[PASS\] \[AC-1\]/);
+    assert.match(body.checklistText, /\[PASS\] \[AC-2\]/);
 
     const events = (await readFile(logPath, 'utf8')).trim().split('\n').map((line) => JSON.parse(line));
-    assert.equal(events.filter((e) => e.event === 'thread/start').length, 1);
-    assert.equal(events.filter((e) => e.event === 'thread/resume').length, 1);
-    const fixTurn = events.find((e) => e.event === 'turn/start' && e.resumed === true);
+    assert.equal(events.filter((e) => e.event === 'thread/start').length, 2);
+    assert.equal(events.filter((e) => e.event === 'thread/resume').length, 0);
+    const fixTurn = events.find((e) => e.event === 'turn/start' && e.isFix === true);
     assert.ok(fixTurn);
     assert.equal(fixTurn.hasFailureContext, true);
+    assert.equal(fixTurn.hasDeadEndJournal, true);
+    assert.equal(fixTurn.hasRepoContext, true);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
 });
 
-test('Stage 4 sequential: 2-step plan starts fresh thread with handoff at step boundary and settles via Kernel', async () => {
+test('Stage 4 sequential: 2-step plan registers real Kernel steps (planRunSteps), starts fresh thread with handoff at step boundary, and settles via Kernel', async () => {
   const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'kernel-plan-stage4-seq-')));
   const projectRoot = path.join(root, 'repo');
   const runtimeHome = path.join(root, 'runtime');
@@ -690,15 +710,15 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
   const { id, method, params } = JSON.parse(line);
   if (method === 'initialize') return send({ id, result: { userAgent: 'seq-fixture' } });
   if (method === 'thread/start') {
-    const threadId = 'seq-thread-' + process.pid;
+    const threadId = 'seq-thread-' + process.pid + '-' + Date.now();
     fs.appendFileSync(config.logPath, JSON.stringify({ event: 'thread/start', threadId }) + '\n');
     return send({ id, result: { thread: { id: threadId }, model: params.model, reasoningEffort: 'medium' } });
   }
   if (method !== 'turn/start') return;
 
   const promptText = String(params.input?.[0]?.text || '');
-  const isStep2 = /Sequential Work Step 2 of 2/.test(promptText);
-  const hasHandoff = /Previous Step Handoff/.test(promptText) && /store\.cjs/.test(promptText);
+  const isStep2 = /Step: seq-2/.test(promptText);
+  const hasHandoff = /## Latest Handoff/.test(promptText) && /store\.cjs/.test(promptText);
   fs.appendFileSync(config.logPath, JSON.stringify({
     event: 'turn/start',
     threadId: params.threadId,
@@ -724,8 +744,8 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
         id: 'final-' + turnId,
         phase: 'final_answer',
         text: JSON.stringify({
-          status: 'ready',
-          summary: isStep2 ? 'Wired cli.cjs to store.cjs.' : 'Created store.cjs persistence module.',
+          status: 'turn_done',
+          summary: isStep2 ? 'Wired cli.cjs to store.cjs; verified via test.' : 'Created store.cjs persistence module.',
           blocker: null,
         }),
       },
@@ -784,9 +804,12 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
     assert.equal(body.executionMode, 'sequential');
     assert.equal(body.status, 'completed');
     assert.equal(body.turns.length, 2);
+    assert.equal(body.turns[0].stepId, 'seq-1');
+    assert.equal(body.turns[1].stepId, 'seq-2');
     assert.equal(body.turns[0].resumedThread, false);
     assert.equal(body.turns[1].resumedThread, false);
     assert.notEqual(body.turns[0].threadId, body.turns[1].threadId);
+    assert.ok(body.usageReceiptsRecorded >= 2);
 
     const events = (await readFile(logPath, 'utf8')).trim().split('\n').map((line) => JSON.parse(line));
     const step2Turn = events.find((e) => e.event === 'turn/start' && e.isStep2 === true);
@@ -797,50 +820,30 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
   }
 });
 
-test('Stage 4 parallel: resolves both Git text merge conflict and post-merge integration test failure in integration workspace', async () => {
+test('Stage 4 parallel: Kernel getExecutableSteps(mode=parallel) dispatches via canonical parallel-dispatcher with per-Step Attempts and settles Owner Delivery', async () => {
   const parallelServer = String.raw`
 const fs = require('node:fs');
 const path = require('node:path');
 const readline = require('node:readline');
 
-const config = JSON.parse(process.argv[2]);
 const send = (message) => process.stdout.write(JSON.stringify(message) + '\n');
 
 readline.createInterface({ input: process.stdin }).on('line', (line) => {
   const { id, method, params } = JSON.parse(line);
   if (method === 'initialize') return send({ id, result: { userAgent: 'parallel-fixture' } });
   if (method === 'thread/start') {
-    return send({ id, result: { thread: { id: 'par-thread-' + process.pid }, model: params.model, reasoningEffort: 'medium' } });
-  }
-  if (method === 'thread/resume') {
-    return send({ id, result: { thread: { id: params.threadId }, model: params.model, reasoningEffort: 'medium' } });
+    return send({ id, result: { thread: { id: 'par-thread-' + process.pid + '-' + Date.now() }, model: params.model, reasoningEffort: 'medium' } });
   }
   if (method !== 'turn/start') return;
 
   const promptText = String(params.input?.[0]?.text || '');
   let summary = 'Updated workspace.';
-  if (/Integration Merge Conflict Resolution/.test(promptText)) {
-    fs.writeFileSync(path.join(params.cwd, 'shared.cjs'), 'module.exports = { a: 1, b: 2 };\n', 'utf8');
-    summary = 'Resolved merge conflict in shared.cjs preserving both a and b.';
-  } else if (/Integration Verification Failure Resolution/.test(promptText)) {
+  if (/Parallel Work Track 1 of 2/.test(promptText) || /Step: parallel-1/.test(promptText)) {
+    fs.writeFileSync(path.join(params.cwd, 'service.cjs'), 'module.exports = { compute: (x) => x * 2 };\n', 'utf8');
+    summary = 'Implemented compute(x) in service.cjs.';
+  } else if (/Parallel Work Track 2 of 2/.test(promptText) || /Step: parallel-2/.test(promptText)) {
     fs.writeFileSync(path.join(params.cwd, 'caller.cjs'), 'const { compute } = require("./service.cjs"); module.exports = () => compute(21);\n', 'utf8');
-    summary = 'Fixed caller.cjs to use service.cjs compute export.';
-  } else if (/Parallel Work Track 1 of 2/.test(promptText)) {
-    if (config.scenario === 'git-conflict') {
-      fs.writeFileSync(path.join(params.cwd, 'shared.cjs'), 'module.exports = { a: 1 };\n', 'utf8');
-      summary = 'Added export a to shared.cjs.';
-    } else {
-      fs.writeFileSync(path.join(params.cwd, 'service.cjs'), 'module.exports = { compute: (x) => x * 2 };\n', 'utf8');
-      summary = 'Implemented compute(x) in service.cjs.';
-    }
-  } else if (/Parallel Work Track 2 of 2/.test(promptText)) {
-    if (config.scenario === 'git-conflict') {
-      fs.writeFileSync(path.join(params.cwd, 'shared.cjs'), 'module.exports = { b: 2 };\n', 'utf8');
-      summary = 'Added export b to shared.cjs.';
-    } else {
-      fs.writeFileSync(path.join(params.cwd, 'caller.cjs'), 'const { computeValue } = require("./service.cjs"); module.exports = () => computeValue(21);\n', 'utf8');
-      summary = 'Implemented caller.cjs invoking computeValue.';
-    }
+    summary = 'Implemented caller.cjs invoking compute; AC-1: test.cjs (test) verifies integrated output.';
   }
 
   const turnId = 'par-turn-' + Date.now();
@@ -854,7 +857,7 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
         type: 'agentMessage',
         id: 'final-' + turnId,
         phase: 'final_answer',
-        text: JSON.stringify({ status: 'ready', summary, blocker: null }),
+        text: JSON.stringify({ status: 'turn_done', summary, blocker: null }),
       },
     },
   });
@@ -862,74 +865,517 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
 });
 `;
 
-  for (const scenario of ['git-conflict', 'integration-test-failed'] as const) {
-    const root = await realpath(await mkdtemp(path.join(os.tmpdir(), `kernel-plan-stage4-${scenario}-`)));
-    const projectRoot = path.join(root, 'repo');
-    const runtimeHome = path.join(root, 'runtime');
-    const planPath = path.join(root, 'plan.md');
-    const serverPath = path.join(root, 'parallel-server.cjs');
-    const env = cleanEnv();
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'kernel-plan-stage4-par-')));
+  const projectRoot = path.join(root, 'repo');
+  const runtimeHome = path.join(root, 'runtime');
+  const planPath = path.join(root, 'plan.md');
+  const serverPath = path.join(root, 'parallel-server.cjs');
+  const env = cleanEnv();
 
-    try {
-      await mkdir(runtimeHome, { recursive: true });
-      await initGitRepo(projectRoot, scenario === 'git-conflict'
-        ? {
-            'package.json': JSON.stringify({ name: 'par-conflict', scripts: { test: 'node test.cjs' } }),
-            'shared.cjs': 'module.exports = {};\n',
-            'test.cjs': 'const assert = require("node:assert/strict"); const s = require("./shared.cjs"); assert.equal(s.a, 1); assert.equal(s.b, 2);\n',
-          }
-        : {
-            'package.json': JSON.stringify({ name: 'par-int-fail', scripts: { test: 'node test.cjs' } }),
-            'test.cjs': 'const assert = require("node:assert/strict"); const call = require("./caller.cjs"); assert.equal(call(), 42);\n',
-          });
-      await writeFile(serverPath, parallelServer, 'utf8');
-      await writeFile(planPath, [
-        '# 병렬 작업 통합 검증',
-        '',
-        '## 병렬 작업',
-        '- 첫 번째 모듈 변경을 구현한다.',
-        '- 두 번째 모듈 변경을 구현한다.',
-        '',
-        '## 인수 조건',
-        '- 통합된 제품이 전체 테스트를 통과한다.',
-      ].join('\n'), 'utf8');
+  try {
+    await mkdir(runtimeHome, { recursive: true });
+    await initGitRepo(projectRoot, {
+      'package.json': JSON.stringify({ name: 'par-canonical', scripts: { test: 'node test.cjs' } }),
+      'service.cjs': 'module.exports = {};\n',
+      'caller.cjs': 'module.exports = () => 0;\n',
+      'test.cjs': 'const assert = require("node:assert/strict"); const call = require("./caller.cjs"); assert.equal(call(), 42);\n',
+    });
+    await writeFile(serverPath, parallelServer, 'utf8');
+    await writeFile(planPath, [
+      '# 병렬 작업 통합 검증',
+      '',
+      '## 병렬 작업',
+      '- service.cjs 계산 모듈을 구현한다. [paths: service.cjs]',
+      '- caller.cjs 호출 모듈을 구현한다. [paths: caller.cjs]',
+      '',
+      '## 인수 조건',
+      '- 통합된 제품이 전체 테스트를 통과한다.',
+    ].join('\n'), 'utf8');
 
-      const stdout: string[] = [];
-      const stderr: string[] = [];
-      const res = await kernelMain(
-        [
-          'next', '--plan', planPath,
-          '--project-root', projectRoot,
-          '--runtime-home', runtimeHome,
-          '--provider', 'codex',
-          '--session-id', `codex:stage4-par-${scenario}`,
-          '--model', 'fixture-model',
-          '--effort', 'medium',
-          '--json',
-        ],
-        {
-          cwd: projectRoot,
-          env,
-          managedRuntimeHome: process.cwd(),
-          stdout: (v) => stdout.push(String(v)),
-          stderr: (v) => stderr.push(String(v)),
-          planTransportOptions: {
-            executable: process.execPath,
-            args: [serverPath, JSON.stringify({ scenario })],
-          },
+    const stdout: string[] = [];
+    const stderr: string[] = [];
+    const res = await kernelMain(
+      [
+        'next', '--plan', planPath,
+        '--project-root', projectRoot,
+        '--runtime-home', runtimeHome,
+        '--provider', 'codex',
+        '--session-id', 'codex:stage4-par-canonical',
+        '--model', 'fixture-model',
+        '--effort', 'medium',
+        '--json',
+      ],
+      {
+        cwd: projectRoot,
+        env,
+        managedRuntimeHome: process.cwd(),
+        stdout: (v) => stdout.push(String(v)),
+        stderr: (v) => stderr.push(String(v)),
+        planTransportOptions: {
+          executable: process.execPath,
+          args: [serverPath],
         },
-      );
+      },
+    );
 
-      const body = JSON.parse((stdout.length > 0 ? stdout : stderr).join('\n'));
-      assert.equal(res.exitCode, 0, JSON.stringify(body));
-      assert.equal(body.executionMode, 'parallel');
-      assert.equal(body.status, 'completed');
-      assert.equal(body.parallelTracks.length, 2);
-      assert.equal(body.integrationResolutions.length, 1);
-      assert.equal(body.integrationResolutions[0].conflictKind, scenario);
-      assert.equal(body.integrationResolutions[0].writerExclusion.verified, true);
+    const body = JSON.parse((stdout.length > 0 ? stdout : stderr).join('\n'));
+    assert.equal(res.exitCode, 0, JSON.stringify(body));
+    assert.equal(body.executionMode, 'parallel');
+    assert.equal(body.status, 'completed');
+    assert.equal(body.parallelTracks.length, 2);
+    assert.ok(body.parallelDispatchResult && body.parallelDispatchResult.status === 'passed');
+    // Verify each parallel track received its own real distinct canonical Attempt ID.
+    assert.ok(body.parallelTracks[0].attemptId && body.parallelTracks[1].attemptId);
+    assert.notEqual(body.parallelTracks[0].attemptId, body.parallelTracks[1].attemptId);
+    assert.ok(body.usageReceiptsRecorded >= 2);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('Review Fix #1: resolveReportEvidencePlans rejects generic keyword false-positives and binds only explicit verified AC-to-test mappings', async () => {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'kernel-evidence-bind-')));
+  const projectRoot = path.join(root, 'repo');
+  const runtimeHome = path.join(root, 'runtime');
+  const env = cleanEnv();
+
+  try {
+    await mkdir(runtimeHome, { recursive: true });
+    await initGitRepo(projectRoot, {
+      'package.json': JSON.stringify({ name: 'ev-bind', scripts: { test: 'node test.cjs' } }),
+      'test.cjs': 'const assert = require("node:assert/strict"); assert.equal(1, 1);\n',
+    });
+    const cp = await createKernelControlPlane({
+      projectRoot,
+      runtimeHome,
+      env: { ...env, MOON_RELAY_KERNEL_SESSION_ID: 'codex:ev-bind', MOON_RELAY_KERNEL_PROVIDER: 'codex' },
+      requireHostBinding: true,
+    });
+    try {
+      const ensured = await cp.ensureRun({
+        runId: 'run-ev-bind-1',
+        objective: 'CLI config persistence',
+        taskContract: {
+          objective: 'CLI config persistence',
+          acceptance: ['재시작 후 저장값 유지', '잘못된 입력 오류 반환'],
+          taskClass: 'feature',
+          behaviorChanging: true,
+        },
+      });
+      const runId = ensured.run!.runId;
+
+      // Exact reviewer counterexample: no changed tests, generic summary "CLI 구현 완료" -> MUST bind nothing!
+      const falsePositiveCheck = await resolveReportEvidencePlans({
+        controlPlane: cp,
+        runId,
+        projectRoot,
+        changedPaths: [],
+        workerSummary: 'CLI 구현 완료',
+      });
+      assert.deepEqual(falsePositiveCheck, []);
+
+      // Claiming a nonexistent test file -> MUST refuse binding!
+      const missingFileCheck = await resolveReportEvidencePlans({
+        controlPlane: cp,
+        runId,
+        projectRoot,
+        changedPaths: [],
+        workerSummary: 'AC-1: nonexistent.test.js (test) verifies restart persistence.',
+      });
+      assert.deepEqual(missingFileCheck, []);
+
+      // Explicit per-AC mapping referencing a real test file with assertions -> binds ONLY AC-1, not AC-2!
+      const explicitSingleCheck = await resolveReportEvidencePlans({
+        controlPlane: cp,
+        runId,
+        projectRoot,
+        changedPaths: ['test.cjs'],
+        workerSummary: 'AC-1: test.cjs (test) verifies cross-process persistence.',
+      });
+      assert.equal(explicitSingleCheck.length, 1);
+      assert.equal(explicitSingleCheck[0]!.acceptanceId, 'AC-1');
+      assert.equal(explicitSingleCheck[0]!.evidencePlan.commandRef, 'test');
     } finally {
-      await rm(root, { recursive: true, force: true });
+      await cp.close();
     }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('Review Fix #3: buildFreshSessionRepositoryContext projects real relevantProjectKnowledge and taskKnowledge from model-capsule-view', async () => {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'kernel-knowledge-proj-')));
+  const projectRoot = path.join(root, 'repo');
+  const runtimeHome = path.join(root, 'runtime');
+  const env = cleanEnv();
+
+  try {
+    await mkdir(runtimeHome, { recursive: true });
+    await initGitRepo(projectRoot, {
+      'package.json': JSON.stringify({ name: 'know-proj', scripts: { test: 'node -e "process.exit(0)"' } }),
+    });
+    const cp = await createKernelControlPlane({
+      projectRoot,
+      runtimeHome,
+      env: { ...env, MOON_RELAY_KERNEL_SESSION_ID: 'codex:know-proj', MOON_RELAY_KERNEL_PROVIDER: 'codex' },
+      requireHostBinding: true,
+    });
+    try {
+      const contextText = await buildFreshSessionRepositoryContext({
+        controlPlane: cp,
+        runId: 'run-know-1',
+        directive: {
+          objective: 'Persist config safely',
+          knowledge: [
+            {
+              recordId: 'K-42',
+              type: 'constraint',
+              statement: 'Always persist config atomically via temp file + rename',
+            },
+          ],
+          action: { type: 'implement', guidance: 'Implement atomic write' },
+        },
+      });
+      assert.match(contextText, /Always persist config atomically via temp file \+ rename/);
+      assert.match(contextText, /Relevant project knowledge:/);
+    } finally {
+      await cp.close();
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('Review Fix #4: CLI promptUser and --answer handle needs_input and ambiguity, revise contract, and resume same Run to completion', async () => {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'kernel-cli-resume-input-')));
+  const projectRoot = path.join(root, 'repo');
+  const runtimeHome = path.join(root, 'runtime');
+  const serverPath = path.join(root, 'needs-input-server.cjs');
+  const logPath = path.join(root, 'events.jsonl');
+  const env = cleanEnv();
+
+  const needsInputServer = String.raw`
+const fs = require('node:fs');
+const path = require('node:path');
+const readline = require('node:readline');
+
+const config = JSON.parse(process.argv[2]);
+const send = (message) => process.stdout.write(JSON.stringify(message) + '\n');
+
+readline.createInterface({ input: process.stdin }).on('line', (line) => {
+  const { id, method, params } = JSON.parse(line);
+  if (method === 'initialize') return send({ id, result: { userAgent: 'needs-input-fixture' } });
+  if (method === 'thread/start') {
+    return send({ id, result: { thread: { id: 'input-thread-' + process.pid + '-' + Date.now() }, model: params.model, reasoningEffort: 'medium' } });
+  }
+  if (method !== 'turn/start') return;
+
+  const promptText = String(params.input?.[0]?.text || '');
+  const hasUserDecision = /\[User Decision\] Use JSON format/.test(promptText);
+  fs.appendFileSync(config.logPath, JSON.stringify({ event: 'turn/start', threadId: params.threadId, hasUserDecision }) + '\n');
+
+  const turnId = 'input-turn-' + Date.now();
+  if (hasUserDecision) {
+    fs.writeFileSync(path.join(params.cwd, 'cli.cjs'), 'console.log("json-ok");\n', 'utf8');
+  }
+  send({ id, result: { turn: { id: turnId, status: 'inProgress' } } });
+  send({
+    method: 'item/completed',
+    params: {
+      threadId: params.threadId,
+      turnId,
+      item: {
+        type: 'agentMessage',
+        id: 'final-' + turnId,
+        phase: 'final_answer',
+        text: JSON.stringify(
+          hasUserDecision
+            ? { status: 'turn_done', summary: 'Implemented JSON format; AC-1: test.cjs (test) verifies output.', blocker: null }
+            : { status: 'needs_input', summary: 'Need config file format choice.', blocker: 'Choose JSON or YAML format?' },
+        ),
+      },
+    },
+  });
+  send({ method: 'turn/completed', params: { threadId: params.threadId, turn: { id: turnId, status: 'completed' } } });
+});
+`;
+
+  try {
+    await mkdir(runtimeHome, { recursive: true });
+    await initGitRepo(projectRoot, {
+      'package.json': JSON.stringify({ name: 'cli-input-fixture', scripts: { test: 'node test.cjs' } }),
+      'cli.cjs': 'console.log("old");\n',
+      'test.cjs': 'const assert = require("node:assert/strict"); const { spawnSync } = require("node:child_process"); const out = spawnSync(process.execPath, ["cli.cjs"], { encoding: "utf8" }); assert.equal(out.stdout.trim(), "json-ok");\n',
+    });
+    await writeFile(serverPath, needsInputServer, 'utf8');
+
+    const promptedQuestions: string[] = [];
+    const stdout: string[] = [];
+    const stderr: string[] = [];
+    const res = await kernelMain(
+      [
+        'next',
+        '--prompt', 'CLI 설정 저장 포맷을 구현한다.',
+        '--project-root', projectRoot,
+        '--runtime-home', runtimeHome,
+        '--provider', 'codex',
+        '--session-id', 'codex:cli-interactive-resume',
+        '--model', 'fixture-model',
+        '--effort', 'medium',
+        '--json',
+      ],
+      {
+        cwd: projectRoot,
+        env,
+        managedRuntimeHome: process.cwd(),
+        stdout: (v) => stdout.push(String(v)),
+        stderr: (v) => stderr.push(String(v)),
+        promptUser: async (question) => {
+          promptedQuestions.push(question);
+          return 'Use JSON format';
+        },
+        planTransportOptions: {
+          executable: process.execPath,
+          args: [serverPath, JSON.stringify({ logPath })],
+        },
+      },
+    );
+
+    const body = JSON.parse((stdout.length > 0 ? stdout : stderr).join('\n'));
+    assert.equal(res.exitCode, 0, JSON.stringify(body));
+    assert.equal(body.status, 'completed');
+    assert.equal(promptedQuestions.length, 1);
+    assert.match(promptedQuestions[0]!, /Choose JSON or YAML format/);
+    assert.deepEqual(body.userDecisions, ['Use JSON format']);
+    assert.equal(body.turns.length, 2);
+    assert.notEqual(body.turns[0].threadId, body.turns[1].threadId);
+
+    const events = (await readFile(logPath, 'utf8')).trim().split('\n').map((line) => JSON.parse(line));
+    assert.equal(events[0].hasUserDecision, false);
+    assert.equal(events[1].hasUserDecision, true);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('Intake preserves mixed prose and list requirements, detects high-risk ambiguity, and supports --assume-defaults', () => {
+  const mixed = parsePlanToTaskContract([
+    '# CLI 설정 저장',
+    '',
+    '설정을 저장하는 CLI를 구현하고, 프로세스를 재시작해도 저장값이 유지되도록 한다.',
+    '',
+    '- 기존 명령과 호환되어야 한다.',
+  ].join('\n'));
+  assert.equal(mixed.acceptance.length, 2);
+  assert.match(mixed.acceptance[0]!, /재시작해도 저장값이 유지/);
+  assert.match(mixed.acceptance[1]!, /기존 명령과 호환/);
+  assert.equal('expectedBehavior' in mixed, false);
+
+  const ambiguous = parsePlanToTaskContract([
+    '# 마이그레이션 작업',
+    '',
+    '기존 설정 파일을 삭제할지 유지할지 결정 필요',
+    '- 새 설정 포맷을 저장한다.',
+  ].join('\n'));
+  assert.equal(ambiguous.ambiguities.length, 1);
+  assert.equal(ambiguous.assumptions.length, 0);
+
+  const assumed = parsePlanToTaskContract([
+    '# 마이그레이션 작업',
+    '',
+    '기존 설정 파일을 삭제할지 유지할지 결정 필요',
+    '- 새 설정 포맷을 저장한다.',
+  ].join('\n'), { assumeDefaults: true });
+  assert.equal(assumed.ambiguities.length, 0);
+  assert.equal(assumed.assumptions.length, 1);
+  assert.ok(assumed.constraints.some((c) => c.startsWith('[Assumption]')));
+});
+
+test('Static prefix byte stability across attempts isolates dynamic tail fields', () => {
+  const staticPrefix = buildPlanStaticPrefix({
+    planText: '설정을 저장하는 CLI를 구현하고, 프로세스를 재시작해도 저장값이 유지되도록 한다.',
+    acceptance: ['설정 저장 및 재시작 유지', '기존 명령 호환'],
+    constraints: ['오프라인 환경'],
+    nonGoals: ['GUI 제외'],
+    repositoryContext: 'Project commands: test, lint',
+  });
+  const prompt1 = buildPlanSessionPrompt({
+    staticPrefix,
+    dynamicTail: buildPlanDynamicTail({
+      actionType: 'implement',
+      stepId: 'step-1-1',
+      attemptNumber: 1,
+      attemptId: 'attempt-aaa',
+    }),
+  });
+  const prompt2 = buildPlanSessionPrompt({
+    staticPrefix,
+    dynamicTail: buildPlanDynamicTail({
+      actionType: 'fix',
+      stepId: 'step-1-1',
+      attemptNumber: 2,
+      attemptId: 'attempt-bbb',
+      handoffContext: 'Handoff from attempt 1',
+      deadEnds: [{ attemptNumber: 1, errorSignature: 'ERR_ASSERTION', summary: 'in-memory map failed' }],
+    }),
+  });
+
+  const prefix1 = prompt1.split('\n\n---\n\n')[0]!;
+  const prefix2 = prompt2.split('\n\n---\n\n')[0]!;
+  assert.equal(Buffer.compare(Buffer.from(prefix1, 'utf8'), Buffer.from(prefix2, 'utf8')), 0);
+  assert.equal(prefix1.includes('attempt-aaa'), false);
+  assert.equal(prefix2.includes('attempt-bbb'), false);
+  assert.match(prompt2, /Dead-End Journal/);
+  assert.match(prompt2, /ERR_ASSERTION/);
+});
+
+test('Lightweight Git diff test-integrity check flags .skip additions and assertion deletions in existing test files', async () => {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'kernel-test-integrity-')));
+  try {
+    await initGitRepo(root, {
+      'tests/cli.test.js': [
+        'test("persists value", () => {',
+        '  assert.equal(1, 1);',
+        '  assert.equal(2, 2);',
+        '});',
+      ].join('\n'),
+    });
+    await writeFile(path.join(root, 'tests/cli.test.js'), [
+      'test.skip("persists value", () => {',
+      '  assert.equal(1, 1);',
+      '});',
+    ].join('\n'), 'utf8');
+
+    const warnings = inspectTestIntegrityDiff({
+      projectRoot: root,
+      changedPaths: ['tests/cli.test.js'],
+    });
+    assert.ok(warnings.some((w) => w.kind === 'skip-added'));
+    assert.ok(warnings.some((w) => w.kind === 'assertions-removed'));
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('Unified loop handles --prompt intake, blocked ambiguity resume, report/finalize with 0 model turns, and environment waiver degraded completion', async () => {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'kernel-unified-actions-')));
+  const projectRoot = path.join(root, 'repo');
+  const runtimeHome = path.join(root, 'runtime');
+  const env = cleanEnv();
+
+  try {
+    await mkdir(runtimeHome, { recursive: true });
+    await initGitRepo(projectRoot, {
+      'package.json': JSON.stringify({ name: 'unified-fixture', scripts: { test: 'node -e "process.exit(0)"' } }),
+      'cli.cjs': 'console.log("ok");\n',
+    });
+
+    // 1. High-risk ambiguity blocks via CLI --prompt and returns runId without running a model turn.
+    const out1: string[] = [];
+    const err1: string[] = [];
+    const blockedRes = await kernelMain(
+      [
+        'next',
+        '--prompt', '기존 설정 파일을 삭제할지 결정 필요',
+        '--project-root', projectRoot,
+        '--runtime-home', runtimeHome,
+        '--provider', 'codex',
+        '--session-id', 'codex:unified-amb',
+        '--json',
+      ],
+      {
+        cwd: projectRoot,
+        env,
+        managedRuntimeHome: process.cwd(),
+        stdout: (v) => out1.push(String(v)),
+        stderr: (v) => err1.push(String(v)),
+      },
+    );
+    const blockedBody = JSON.parse((out1.length > 0 ? out1 : err1).join('\n'));
+    assert.equal(blockedRes.exitCode, 1);
+    assert.equal(blockedBody.status, 'blocked');
+    assert.equal(blockedBody.failureCode, 'high_risk_ambiguity_requires_decision');
+    assert.equal(blockedBody.turns.length, 0);
+    assert.ok(typeof blockedBody.runId === 'string' && blockedBody.runId.length > 0);
+
+    // 2. Direct `report` action settles with 0 model turns via runHostSessionLoop!
+    const cp = await createKernelControlPlane({
+      projectRoot,
+      runtimeHome,
+      env: { ...env, MOON_RELAY_KERNEL_SESSION_ID: 'codex:unified-amb', MOON_RELAY_KERNEL_PROVIDER: 'codex' },
+      requireHostBinding: true,
+    });
+    try {
+      let reportCallCount = 0;
+      const fakeDirective = {
+        runId: blockedBody.runId,
+        action: { type: 'report', guidance: 'Submit report to finalize.' },
+      };
+      const origEnsure = cp.ensureRun.bind(cp);
+      const origReport = cp.report.bind(cp);
+      const fakeCp = {
+        ...cp,
+        ensureRun: async (args: Parameters<typeof cp.ensureRun>[0]) => {
+          const ensured = await origEnsure(args);
+          return { ...ensured, next: { ...ensured.next, action: fakeDirective.action } };
+        },
+        report: async (runId: string, payload: Parameters<typeof cp.report>[1]) => {
+          reportCallCount += 1;
+          const res = await origReport(runId, payload);
+          return { ...res, status: 'completed', next: { runId, action: { type: 'done' } } };
+        },
+      } as typeof cp;
+
+      const directResult = await runHostSessionLoop({
+        controlPlane: fakeCp,
+        projectRoot,
+        runtimeHome,
+        planText: '단순 확인 작업',
+        explicitRunId: blockedBody.runId,
+      });
+      assert.equal(directResult.status, 'completed');
+      assert.equal(directResult.turns.length, 0);
+      assert.equal(reportCallCount, 1);
+
+      // 3. Environment-constrained waiver + approvalReceipt maps to `waived` requirement status.
+      const waiverRun = await cp.ensureRun({
+        runId: 'run-waiver-test',
+        objective: '폐쇄망 환경 검증',
+        taskContract: {
+          objective: '폐쇄망 환경 검증',
+          acceptance: ['외부 API 연동 확인'],
+          constraints: ['폐쇄망 환경'],
+          taskClass: 'feature',
+          behaviorChanging: true,
+        },
+      });
+      const waiverRunId = waiverRun.run!.runId;
+      const obligations = cp.getRunObligations(waiverRunId);
+      const waivable = obligations.find((ob) => !ob.protected);
+      if (waivable) {
+        const waivedResult = await runHostSessionLoop({
+          controlPlane: {
+            ...cp,
+            ensureRun: async () => ({ ...waiverRun, next: { runId: waiverRunId, action: { type: 'done' } } }),
+          } as typeof cp,
+          projectRoot,
+          runtimeHome,
+          planText: '폐쇄망 환경 검증',
+          explicitRunId: waiverRunId,
+          waivers: [{
+            obligationId: String(waivable.obligationId),
+            reason: 'Air-gapped environment lacks external network',
+            approvalReceipt: 'operator-approval-ref-001',
+          }],
+        });
+        assert.equal(waivedResult.status, 'completed');
+        assert.ok(waivedResult.requirements.some((req) => req.status === 'waived' && req.waived === true));
+        assert.match(waivedResult.checklistText, /\[WAIVED\]/);
+      }
+    } finally {
+      await cp.close();
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
   }
 });

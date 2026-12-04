@@ -1,12 +1,33 @@
-// Deterministic plan-to-contract intake for `kernel next --plan`.
-// Preserves user requirements verbatim without extra LLM planning calls or
-// upfront file-path guessing. Recognizes explicit sequential steps or parallel
-// tracks only when declared in the plan text.
+// Deterministic plan/prompt/doc intake for `kernel next --plan|--prompt|--doc`.
+// Preserves user requirements verbatim (including mixed prose + list inputs)
+// without extra LLM planning calls or upfront file-path guessing. Recognizes
+// explicit sequential steps or parallel tracks only when declared, registers
+// explicit steps into taskContract.steps for Kernel `planRunSteps`, detects
+// high-risk ambiguities, and builds byte-stable static prefixes with isolated
+// dynamic tails for fresh-session execution.
+
+import type { LoopDeadEndEntry } from './loop-handoff.js';
 
 export interface PlanStepUnit {
   id: string;
   title: string;
   mode: 'sequential' | 'parallel';
+  allowedPaths?: string[];
+}
+
+export interface PlanDeclaredStep {
+  stepId: string;
+  objective: string;
+  dependsOn: string[];
+  allowedPaths?: string[];
+  expectedOutputs?: string[];
+}
+
+export interface PlanAmbiguity {
+  id: string;
+  question: string;
+  reason: string;
+  defaultAssumption: string;
 }
 
 export interface PlanTaskContractInput extends Record<string, unknown> {
@@ -14,8 +35,14 @@ export interface PlanTaskContractInput extends Record<string, unknown> {
   acceptance: string[];
   constraints?: string[];
   nonGoals?: string[];
+  steps?: PlanDeclaredStep[];
   taskClass: string;
   behaviorChanging: boolean;
+}
+
+export interface PlanIntakeOptions {
+  assumeDefaults?: boolean;
+  sourceKind?: 'plan' | 'prompt' | 'doc';
 }
 
 export interface PlanIntakeResult {
@@ -23,9 +50,12 @@ export interface PlanIntakeResult {
   acceptance: string[];
   constraints: string[];
   nonGoals: string[];
+  assumptions: string[];
+  ambiguities: PlanAmbiguity[];
   executionMode: 'single' | 'sequential' | 'parallel';
   units: PlanStepUnit[];
   rawPlan: string;
+  sourceKind: 'plan' | 'prompt' | 'doc';
   taskContract: PlanTaskContractInput;
 }
 
@@ -44,15 +74,6 @@ export interface PlanFixContext {
     exitCode?: number | null;
     errorSummary?: string | null;
     outputExcerpt?: string | null;
-  }>;
-}
-
-export interface PlanSequentialHandoff {
-  completedSteps: Array<{
-    stepId: string;
-    title: string;
-    summary: string;
-    changedPaths: string[];
   }>;
 }
 
@@ -78,6 +99,11 @@ const CONSTRAINT_HEADING_RE = /^(?:constraints?|environment|verification\s+envir
 const NON_GOAL_HEADING_RE = /^(?:non[- ]?goals?|out\s+of\s+scope|제외(?:\s*범위)?|비목표)/iu;
 const SEQUENTIAL_HEADING_RE = /^(?:steps?|phases?|work\s+steps?|작업\s*순서|순차(?:\s*작업|\s*단계)?|단계(?:\s*목록)?)/iu;
 const PARALLEL_HEADING_RE = /^(?:parallel(?:\s+tracks?|\s+tasks?|\s+work)?|병렬(?:\s*작업|\s*트랙)?)/iu;
+const AMBIGUITY_HEADING_RE = /^(?:open\s+questions?|ambiguities?|decisions?\s+needed|tbd|미결\s*사항|결정\s*필요|확인\s*필요)/iu;
+
+const EXPLICIT_TRACK_PATHS_RE = /\[paths:\s*([^\]]+)\]/iu;
+const HIGH_RISK_AMBIGUITY_MARKER_RE = /(?:\bTBD\b|\bTODO\s*\(\s*decision\s*\)|\bDECISION\s+REQUIRED\b|미정|결정\s*필요|선택\s*필요|확정\s*필요)/iu;
+const HIGH_RISK_DOMAIN_RE = /(?:삭제|제거|초기화|마이그레이션|덮어쓰기|호환\s*파괴|인증|권한|결제|스키마|데이터\s*손실|delete|drop|truncate|migration|breaking|overwrite|auth|security|schema|irreversible)/iu;
 
 const stripBom = (text: string): string => text.replace(/^\uFEFF/u, '');
 
@@ -106,8 +132,56 @@ const uniqueNonEmpty = (items: readonly string[]): string[] => [
   ...new Set(items.map(cleanLine).filter(Boolean)),
 ];
 
+const parseExplicitUnitPaths = (rawTitle: string): { title: string; allowedPaths?: string[] } => {
+  const match = EXPLICIT_TRACK_PATHS_RE.exec(rawTitle);
+  if (!match) return { title: cleanLine(rawTitle) };
+  const paths = match[1]!
+    .split(/[,\s]+/u)
+    .map((entry) => entry.trim())
+    .filter(Boolean);
+  const title = cleanLine(rawTitle.replace(EXPLICIT_TRACK_PATHS_RE, ''));
+  return paths.length > 0 ? { title, allowedPaths: paths } : { title };
+};
+
+const detectHighRiskAmbiguities = ({
+  ambiguityLines,
+  bodyLines,
+}: {
+  ambiguityLines: readonly string[];
+  bodyLines: readonly string[];
+}): PlanAmbiguity[] => {
+  const detected: PlanAmbiguity[] = [];
+  const seen = new Set<string>();
+  const push = (question: string, reason: string) => {
+    const cleaned = cleanLine(question);
+    if (!cleaned || seen.has(cleaned)) return;
+    seen.add(cleaned);
+    detected.push({
+      id: `AMB-${detected.length + 1}`,
+      question: cleaned,
+      reason,
+      defaultAssumption: `[Assumption] Proceed with the safest non-destructive default for: ${cleaned}`,
+    });
+  };
+
+  for (const line of ambiguityLines) {
+    push(line, 'explicit-open-question-section');
+  }
+  for (const line of bodyLines) {
+    if (HIGH_RISK_AMBIGUITY_MARKER_RE.test(line)) {
+      push(line, 'unresolved-decision-marker');
+      continue;
+    }
+    if (line.endsWith('?') && HIGH_RISK_DOMAIN_RE.test(line)) {
+      push(line, 'high-risk-unresolved-question');
+    }
+  }
+  return detected;
+};
+
 export const parsePlanToTaskContract = (
   planText: string,
+  options: PlanIntakeOptions = {},
 ): PlanIntakeResult => {
   const rawPlan = stripBom(String(planText || '')).replace(/\r\n/gu, '\n').trim();
   if (!rawPlan) {
@@ -116,9 +190,11 @@ export const parsePlanToTaskContract = (
     });
   }
 
+  const sourceKind = options.sourceKind ?? 'plan';
+  const assumeDefaults = options.assumeDefaults === true;
   const lines = rawPlan.split('\n');
   let titleObjective: string | null = null;
-  let currentSection: 'body' | 'acceptance' | 'constraints' | 'nonGoals' | 'sequential' | 'parallel' = 'body';
+  let currentSection: 'body' | 'acceptance' | 'constraints' | 'nonGoals' | 'sequential' | 'parallel' | 'ambiguities' = 'body';
   const sectionAcceptance: string[] = [];
   const bodyBullets: string[] = [];
   const bodyProse: string[] = [];
@@ -126,6 +202,7 @@ export const parsePlanToTaskContract = (
   const nonGoals: string[] = [];
   const sequentialTitles: string[] = [];
   const parallelTitles: string[] = [];
+  const ambiguityLines: string[] = [];
 
   for (const rawLine of lines) {
     const trimmed = rawLine.trim();
@@ -148,6 +225,8 @@ export const parsePlanToTaskContract = (
         currentSection = 'parallel';
       } else if (SEQUENTIAL_HEADING_RE.test(headingText)) {
         currentSection = 'sequential';
+      } else if (AMBIGUITY_HEADING_RE.test(headingText)) {
+        currentSection = 'ambiguities';
       } else {
         currentSection = 'body';
       }
@@ -163,6 +242,7 @@ export const parsePlanToTaskContract = (
       else if (currentSection === 'nonGoals') nonGoals.push(item);
       else if (currentSection === 'sequential') sequentialTitles.push(item);
       else if (currentSection === 'parallel') parallelTitles.push(item);
+      else if (currentSection === 'ambiguities') ambiguityLines.push(item);
       else bodyBullets.push(item);
       continue;
     }
@@ -177,6 +257,8 @@ export const parsePlanToTaskContract = (
       sequentialTitles.push(cleanLine(trimmed));
     } else if (currentSection === 'parallel') {
       parallelTitles.push(cleanLine(trimmed));
+    } else if (currentSection === 'ambiguities') {
+      ambiguityLines.push(cleanLine(trimmed));
     } else {
       bodyProse.push(trimmed);
     }
@@ -190,29 +272,84 @@ export const parsePlanToTaskContract = (
       ? 'sequential'
       : 'single';
   const units: PlanStepUnit[] = executionMode === 'parallel'
-    ? normalizedParallel.map((title, index) => ({ id: `parallel-${index + 1}`, title, mode: 'parallel' }))
+    ? normalizedParallel.map((rawTitle, index) => {
+        const parsed = parseExplicitUnitPaths(rawTitle);
+        return {
+          id: `parallel-${index + 1}`,
+          title: parsed.title,
+          mode: 'parallel',
+          ...(parsed.allowedPaths ? { allowedPaths: parsed.allowedPaths } : {}),
+        };
+      })
     : executionMode === 'sequential'
-      ? normalizedSequential.map((title, index) => ({ id: `seq-${index + 1}`, title, mode: 'sequential' }))
+      ? normalizedSequential.map((rawTitle, index) => {
+          const parsed = parseExplicitUnitPaths(rawTitle);
+          return {
+            id: `seq-${index + 1}`,
+            title: parsed.title,
+            mode: 'sequential',
+            ...(parsed.allowedPaths ? { allowedPaths: parsed.allowedPaths } : {}),
+          };
+        })
       : [];
 
+  const bodyProseSentences = bodyProse.length > 0 ? splitSentences(bodyProse.join('\n')) : [];
   const objective = titleObjective || cleanLine(bodyProse[0] || rawPlan);
-  const acceptance = uniqueNonEmpty(
-    sectionAcceptance.length > 0
-      ? sectionAcceptance
-      : bodyBullets.length > 0
-        ? bodyBullets
-        : units.length > 0
-          ? units.map((unit) => unit.title)
-          : splitSentences(bodyProse.length > 0 ? bodyProse.join('\n') : rawPlan),
-  );
-  const normalizedConstraints = uniqueNonEmpty(constraints);
+
+  // Preserve ALL user requirements across mixed prose, bullets, and explicit
+  // acceptance sections so prose requirements are never dropped when lists exist.
+  const combinedRequirements = uniqueNonEmpty([
+    ...bodyProseSentences,
+    ...bodyBullets,
+    ...sectionAcceptance,
+  ]);
+  const acceptance = combinedRequirements.length > 0
+    ? combinedRequirements
+    : units.length > 0
+      ? uniqueNonEmpty(units.map((unit) => unit.title))
+      : uniqueNonEmpty(splitSentences(rawPlan));
+
+  const detectedAmbiguities = detectHighRiskAmbiguities({
+    ambiguityLines,
+    bodyLines: [...bodyProseSentences, ...bodyBullets, ...sectionAcceptance],
+  });
+  const assumptions = assumeDefaults
+    ? detectedAmbiguities.map((entry) => entry.defaultAssumption)
+    : [];
+  const activeAmbiguities = assumeDefaults ? [] : detectedAmbiguities;
+
+  const normalizedConstraints = uniqueNonEmpty([...constraints, ...assumptions]);
   const normalizedNonGoals = uniqueNonEmpty(nonGoals);
+
+  // Register explicit sequential and parallel steps directly in taskContract.steps
+  // so Kernel `planRunSteps` and `getExecutableSteps` own durable Step Ledger
+  // progression and parallel admission instead of Host memory.
+  const declaredSteps: PlanDeclaredStep[] = executionMode === 'sequential'
+    ? units.map((unit, index) => ({
+        stepId: unit.id,
+        objective: unit.title,
+        dependsOn: index === 0 ? [] : [units[index - 1]!.id],
+        ...(unit.allowedPaths ? { allowedPaths: unit.allowedPaths } : {}),
+      }))
+    : executionMode === 'parallel'
+      ? units.map((unit) => ({
+          stepId: unit.id,
+          objective: unit.title,
+          dependsOn: [],
+          ...(unit.allowedPaths ? { allowedPaths: unit.allowedPaths, expectedOutputs: unit.allowedPaths } : {}),
+        }))
+      : [];
+
+  const hasProvisionalSteps = declaredSteps.length > 0
+    && declaredSteps.some((step) => !step.allowedPaths || step.allowedPaths.length === 0);
 
   const taskContract: PlanTaskContractInput = {
     objective,
     acceptance: acceptance.length > 0 ? acceptance : [objective],
     ...(normalizedConstraints.length > 0 ? { constraints: normalizedConstraints } : {}),
     ...(normalizedNonGoals.length > 0 ? { nonGoals: normalizedNonGoals } : {}),
+    ...(declaredSteps.length > 0 ? { steps: declaredSteps } : {}),
+    ...(hasProvisionalSteps ? { flags: { provisionalStepScope: true } } : {}),
     taskClass: 'feature',
     behaviorChanging: true,
   };
@@ -222,9 +359,12 @@ export const parsePlanToTaskContract = (
     acceptance: acceptance.length > 0 ? acceptance : [objective],
     constraints: normalizedConstraints,
     nonGoals: normalizedNonGoals,
+    assumptions,
+    ambiguities: activeAmbiguities,
     executionMode,
     units,
     rawPlan,
+    sourceKind,
     taskContract,
   };
 };
@@ -232,20 +372,25 @@ export const parsePlanToTaskContract = (
 export const buildPlanDeveloperInstructions = (): string => [
   'You are the product developer working directly inside this repository.',
   'Read the codebase, implement the requested plan, and verify real user behavior with the project commands or tests.',
+  'When writing new behavioral tests, assert through the real CLI/entrypoint and real storage or process-restart boundaries; do not mock away core storage or process boundaries.',
+  'Do not add .skip or delete existing assertions in existing test files.',
   'Do not invoke any Moonshot Relay or Kernel CLI/MCP commands, do not search Kernel source files, and do not write contract or report JSON files.',
-  'When finished (or if blocked by an external constraint or missing user decision), respond with the required 3-field JSON object: status ("ready" or "blocked"), summary, and blocker (null when ready).',
+  'In your summary, explicitly map each acceptance criterion to the test file and project command that proves it (e.g. "AC-1: test.cjs (test) verifies restart persistence; AC-2: test.cjs (test) verifies legacy command").',
+  'When finished with this turn (or if blocked / needing a user decision), respond with the required 3-field JSON object: status ("turn_done", "blocked", or "needs_input"), summary, and blocker (null when status is "turn_done").',
 ].join('\n');
 
-export const buildPlanInitialPrompt = ({
+export const buildPlanStaticPrefix = ({
   planText,
   acceptance,
   constraints,
   nonGoals,
+  repositoryContext = '',
 }: {
   planText: string;
   acceptance: readonly string[];
   constraints?: readonly string[];
   nonGoals?: readonly string[];
+  repositoryContext?: string;
 }): string => {
   const sections = [
     '# Task Plan',
@@ -272,191 +417,142 @@ export const buildPlanInitialPrompt = ({
       ...nonGoals.map((item) => `- ${item}`),
     );
   }
+  if (repositoryContext.trim()) {
+    sections.push(
+      '',
+      '## Repository Context & Project Knowledge',
+      repositoryContext.trim(),
+    );
+  }
   sections.push(
     '',
-    'Implement the plan and add or run tests that prove the required user behaviors directly (including end-to-end behavior where applicable).',
+    'Implement the plan and add or run tests that prove the required user behaviors directly through real entrypoints (no mocking core persistence or process boundaries).',
   );
   return sections.join('\n');
 };
 
-export const buildPlanSequentialStepPrompt = ({
-  planText,
-  stepIndex,
-  totalSteps,
-  stepTitle,
-  acceptance,
-  constraints,
-  nonGoals,
-  handoff,
+export const buildPlanDynamicTail = ({
+  actionType,
+  stepId = null,
+  stepObjective = null,
+  attemptNumber,
+  attemptId = null,
+  handoffContext = '',
+  fixContext = null,
+  deadEnds = [],
+  integrationContext = null,
 }: {
-  planText: string;
-  stepIndex: number;
-  totalSteps: number;
-  stepTitle: string;
-  acceptance: readonly string[];
-  constraints?: readonly string[];
-  nonGoals?: readonly string[];
-  handoff?: PlanSequentialHandoff | null;
+  actionType: 'implement' | 'fix' | 'integration-fix';
+  stepId?: string | null;
+  stepObjective?: string | null;
+  attemptNumber: number;
+  attemptId?: string | null;
+  handoffContext?: string;
+  fixContext?: PlanFixContext | null;
+  deadEnds?: readonly LoopDeadEndEntry[];
+  integrationContext?: PlanIntegrationFixContext | null;
 }): string => {
-  const sections = [
-    `# Sequential Work Step ${stepIndex + 1} of ${totalSteps}`,
-    `Current focus: ${stepTitle}`,
-    '',
-    '## Overall Task Plan',
-    planText.trim(),
+  const lines: string[] = [
+    `# Current Execution Turn (action=${actionType}, attempt=${attemptNumber})`,
   ];
-  if (handoff && handoff.completedSteps.length > 0) {
-    sections.push('', '## Previous Step Handoff');
-    for (const prev of handoff.completedSteps) {
-      sections.push(`- ${prev.stepId} (${prev.title}): ${prev.summary}`);
-      if (prev.changedPaths.length > 0) {
-        sections.push(`  Changed files: ${prev.changedPaths.join(', ')}`);
+  if (stepId) lines.push(`Step: ${stepId}${stepObjective ? ` — ${stepObjective}` : ''}`);
+  if (attemptId) lines.push(`Attempt ID: ${attemptId}`);
+
+  if (handoffContext.trim()) {
+    lines.push('', '## Latest Handoff', handoffContext.trim());
+  }
+
+  if (deadEnds.length > 0) {
+    lines.push('', '## Prior Failed Hypotheses (Dead-End Journal — do not repeat these)');
+    for (const entry of deadEnds) {
+      const prefix = entry.attemptNumber ? `Attempt #${entry.attemptNumber}` : 'Prior attempt';
+      lines.push(`- ${prefix}: error=${entry.errorSignature} | tried=${entry.summary}`);
+      if (entry.expected) lines.push(`  Expected: ${entry.expected}`);
+      if (entry.observed) lines.push(`  Observed: ${entry.observed}`);
+    }
+  }
+
+  if (fixContext) {
+    lines.push('', `## Verification Failure (attempt ${fixContext.attemptNumber})`, `Failure summary: ${fixContext.failureSummary}`);
+    if (fixContext.unmetRequirements.length > 0) {
+      lines.push('', '### Unmet Requirements');
+      for (const item of fixContext.unmetRequirements) {
+        lines.push(`- [${item.id}] ${item.statement}`);
+        if (item.expected) lines.push(`  Expected: ${item.expected}`);
+        if (item.observed) lines.push(`  Observed: ${item.observed}`);
+      }
+    }
+    if (fixContext.verificationOutputs.length > 0) {
+      lines.push('', '### Observed Verification Failures');
+      for (const output of fixContext.verificationOutputs) {
+        const header = [
+          output.obligationId,
+          output.commandRef ? `command=${output.commandRef}` : null,
+          output.exitCode !== undefined && output.exitCode !== null ? `exitCode=${output.exitCode}` : null,
+        ].filter(Boolean).join(' · ');
+        lines.push(`- ${header}`);
+        if (output.errorSummary) lines.push(`  Error: ${output.errorSummary}`);
+        if (output.outputExcerpt) lines.push(`  Output: ${output.outputExcerpt}`);
       }
     }
   }
-  if (acceptance.length > 0) {
-    sections.push(
-      '',
-      '## Overall Required User Behaviors',
-      ...acceptance.map((item, index) => `${index + 1}. ${item}`),
-    );
+
+  if (integrationContext) {
+    const heading = integrationContext.conflictKind === 'git-conflict'
+      ? '## Integration Merge Conflict Resolution'
+      : '## Integration Verification Failure Resolution';
+    lines.push('', heading, 'Multiple parallel work tracks were merged into this integration workspace.');
+    for (const worker of integrationContext.workerSummaries) {
+      lines.push(`- [${worker.trackId}] ${worker.title}: ${worker.summary}`);
+      if (worker.changedPaths.length > 0) {
+        lines.push(`  Changed files: ${worker.changedPaths.join(', ')}`);
+      }
+    }
+    if (integrationContext.conflictFiles.length > 0) {
+      lines.push(`Conflicted files: ${integrationContext.conflictFiles.join(', ')}`);
+    }
+    if (integrationContext.conflictExcerpt) {
+      lines.push('```diff', integrationContext.conflictExcerpt.slice(0, 4000), '```');
+    }
+    if (integrationContext.verificationFailure) {
+      lines.push(integrationContext.verificationFailure.slice(0, 4000));
+    }
   }
-  if (constraints && constraints.length > 0) {
-    sections.push('', '## Constraints', ...constraints.map((item) => `- ${item}`));
-  }
-  if (nonGoals && nonGoals.length > 0) {
-    sections.push('', '## Non-Goals', ...nonGoals.map((item) => `- ${item}`));
-  }
-  sections.push(
+
+  lines.push(
     '',
-    'Complete the current sequential step, verify your changes locally, and respond with the 3-field status JSON.',
+    'Complete the current work, verify real behavior locally, explain which test/command proves each requirement in summary, and respond with the 3-field status JSON.',
   );
-  return sections.join('\n');
+  return lines.join('\n');
 };
 
+export const buildPlanSessionPrompt = ({
+  staticPrefix,
+  dynamicTail,
+}: {
+  staticPrefix: string;
+  dynamicTail: string;
+}): string => `${staticPrefix}\n\n---\n\n${dynamicTail}`;
+
 export const buildPlanParallelWorkerPrompt = ({
-  planText,
+  staticPrefix,
   trackIndex,
   totalTracks,
   trackTitle,
-  acceptance,
-  constraints,
-  nonGoals,
+  stepId = null,
 }: {
-  planText: string;
+  staticPrefix: string;
   trackIndex: number;
   totalTracks: number;
   trackTitle: string;
-  acceptance: readonly string[];
-  constraints?: readonly string[];
-  nonGoals?: readonly string[];
-}): string => {
-  const sections = [
+  stepId?: string | null;
+}): string => buildPlanSessionPrompt({
+  staticPrefix,
+  dynamicTail: [
     `# Parallel Work Track ${trackIndex + 1} of ${totalTracks}`,
+    ...(stepId ? [`Step: ${stepId}`] : []),
     `Assigned track: ${trackTitle}`,
     '',
-    '## Overall Task Plan',
-    planText.trim(),
-  ];
-  if (acceptance.length > 0) {
-    sections.push(
-      '',
-      '## Overall Required User Behaviors',
-      ...acceptance.map((item, index) => `${index + 1}. ${item}`),
-    );
-  }
-  if (constraints && constraints.length > 0) {
-    sections.push('', '## Constraints', ...constraints.map((item) => `- ${item}`));
-  }
-  if (nonGoals && nonGoals.length > 0) {
-    sections.push('', '## Non-Goals', ...nonGoals.map((item) => `- ${item}`));
-  }
-  sections.push(
-    '',
-    'Implement your assigned track cleanly in this isolated workspace, run relevant tests, and respond with the 3-field status JSON.',
-  );
-  return sections.join('\n');
-};
-
-export const buildPlanIntegrationFixPrompt = ({
-  planText,
-  acceptance,
-  context,
-}: {
-  planText: string;
-  acceptance: readonly string[];
-  context: PlanIntegrationFixContext;
-}): string => {
-  const heading = context.conflictKind === 'git-conflict'
-    ? '# Integration Merge Conflict Resolution'
-    : '# Integration Verification Failure Resolution';
-  const lines = [
-    heading,
-    'Multiple parallel work tracks were merged into this integration workspace. Both tracks\' changes are present here.',
-    '',
-    '## Overall Task Plan',
-    planText.trim(),
-    '',
-    '## Parallel Track Summaries',
-  ];
-  for (const worker of context.workerSummaries) {
-    lines.push(`- [${worker.trackId}] ${worker.title}: ${worker.summary}`);
-    if (worker.changedPaths.length > 0) {
-      lines.push(`  Changed files: ${worker.changedPaths.join(', ')}`);
-    }
-  }
-  if (context.conflictKind === 'git-conflict') {
-    lines.push('', '## Merge Conflicts to Resolve');
-    if (context.conflictFiles.length > 0) {
-      lines.push(`Conflicted files: ${context.conflictFiles.join(', ')}`);
-    }
-    if (context.conflictExcerpt) {
-      lines.push('```diff', context.conflictExcerpt.slice(0, 4000), '```');
-    }
-    lines.push('', 'Resolve every merge conflict preserving both tracks\' intended behavior, remove all conflict markers, verify tests pass, and respond with the 3-field status JSON.');
-  } else {
-    lines.push('', '## Integration Test Failure');
-    if (context.verificationFailure) {
-      lines.push(context.verificationFailure.slice(0, 4000));
-    }
-    lines.push('', 'Fix the integration incompatibility between the merged tracks so all required behaviors and tests pass, then respond with the 3-field status JSON.');
-  }
-  if (acceptance.length > 0) {
-    lines.push('', '## Required User Behaviors', ...acceptance.map((item, index) => `${index + 1}. ${item}`));
-  }
-  return lines.join('\n');
-};
-
-export const buildPlanFixPrompt = (fix: PlanFixContext): string => {
-  const lines = [
-    `Verification failed on attempt ${fix.attemptNumber}. Fix the product implementation or tests in this repository so every required behavior passes.`,
-    '',
-    `Failure summary: ${fix.failureSummary}`,
-  ];
-  if (fix.unmetRequirements.length > 0) {
-    lines.push('', '## Unmet Requirements');
-    for (const item of fix.unmetRequirements) {
-      lines.push(`- [${item.id}] ${item.statement}`);
-      if (item.expected) lines.push(`  Expected: ${item.expected}`);
-      if (item.observed) lines.push(`  Observed: ${item.observed}`);
-    }
-  }
-  if (fix.verificationOutputs.length > 0) {
-    lines.push('', '## Observed Verification Failures');
-    for (const output of fix.verificationOutputs) {
-      const header = [
-        output.obligationId,
-        output.commandRef ? `command=${output.commandRef}` : null,
-        output.exitCode !== undefined && output.exitCode !== null ? `exitCode=${output.exitCode}` : null,
-      ].filter(Boolean).join(' · ');
-      lines.push(`- ${header}`);
-      if (output.errorSummary) lines.push(`  Error: ${output.errorSummary}`);
-      if (output.outputExcerpt) lines.push(`  Output: ${output.outputExcerpt}`);
-    }
-  }
-  lines.push(
-    '',
-    'Inspect the failure, fix the root cause, verify locally, and respond with the 3-field status JSON.',
-  );
-  return lines.join('\n');
-};
+    'Implement your assigned track cleanly in this isolated workspace, verify relevant behavior locally, and respond with the 3-field status JSON.',
+  ].join('\n'),
+});

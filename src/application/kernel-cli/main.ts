@@ -24,6 +24,7 @@ interface KernelCliApplicationOptions {
   managedRuntimeHome?: string;
   readJsonFile?: ((file: string) => Promise<unknown>) | null;
   readTextFile?: ((file: string) => Promise<string>) | null;
+  promptUser?: ((question: string) => Promise<string | null>) | null;
   planTransportOptions?: CodexAppServerTransportOptions;
   emitOutput?: (value: string) => void;
   emitError?: (value: string) => void;
@@ -97,7 +98,7 @@ if (args.includes('--help') || args.includes('-h') || command === 'help') {
   } = {
     usage: 'kernel <command> [options]',
     commands: {
-      next: 'kernel next [run-id] [--contract-json <file>] [--plan <file> [--model <id>] [--effort <level>]] [--diagnose [--failure-json <file>] [--previous-recovery-json <file>] [--reconcile-derived-state]] [--project-root <path>] [--json] [--verbose]',
+      next: 'kernel next [run-id] [--contract-json <file>] [--plan <file> | --prompt <text> | --doc <file>] [--assume-defaults] [--answer <text>] [--model <id>] [--effort <level>] [--diagnose [--failure-json <file>] [--previous-recovery-json <file>] [--reconcile-derived-state]] [--project-root <path>] [--json] [--verbose]',
       report: 'kernel report [run-id] --report-json <file> [--project-root <path>] [--json] [--verbose]',
       approve: 'kernel approve [run-id] [--obligation <id>] [--reason <text>] [--approver <name>] [--approval-ref <host-ref>] [--all-judgments] [--json]',
       status: 'kernel status --run-id <id> [--json]',
@@ -177,7 +178,11 @@ const locatorDiscovery = discoverRunLocator({
 // an ambiguous or stale address-book entry must not block immediate execution:
 // the control plane will safely issue a fresh Run instead of making an uncertain binding.
 const hasContractInput = Boolean(
-  getArgValue('--contract-json') || getArgValue('--objective-json') || getArgValue('--plan')
+  getArgValue('--contract-json')
+  || getArgValue('--objective-json')
+  || getArgValue('--plan')
+  || getArgValue('--prompt')
+  || getArgValue('--doc')
 );
 const locatorDiscoveryFailureAllowed = !['doctor', 'version', '--version', 'context'].includes(command)
   && !(command === 'next' && args.includes('--diagnose'))
@@ -641,29 +646,67 @@ try {
     // this foreground CLI Host runs the plan end-to-end.
     const positionalRunId = args[1] && !args[1].startsWith('--') ? args[1] : null;
     const planFile = getArgValue('--plan');
+    const docFile = getArgValue('--doc');
+    const promptArg = getArgValue('--prompt');
     const contractFile = getArgValue('--contract-json') || getArgValue('--objective-json');
     const explicitRunId = getArgValue('--run-id') || positionalRunId;
     const isLocatorUnresolved = ['ambiguous', 'stale'].includes(locatorDiscovery.status);
     const invocationIntent = getArgValue('--invocation-intent')
       || (isLocatorUnresolved ? 'new-task' : null);
-    if (planFile) {
+    const hostInputSourceCount = [planFile, docFile, promptArg].filter(Boolean).length;
+    if (hostInputSourceCount > 1) {
+      throw Object.assign(new Error('Specify only one of --plan, --doc, or --prompt'), {
+        code: 'plan_input_source_conflict',
+      });
+    }
+    if (planFile || docFile || promptArg) {
       if (contractFile) {
-        throw Object.assign(new Error('Cannot combine --plan with --contract-json or --objective-json'), {
+        throw Object.assign(new Error('Cannot combine --plan/--doc/--prompt with --contract-json or --objective-json'), {
           code: 'plan_and_contract_conflict',
         });
       }
-      const resolvedPlanPath = resolvePath(planFile);
-      const planText = typeof options.readTextFile === 'function'
-        ? await options.readTextFile(resolvedPlanPath)
-        : await (await import('node:fs/promises')).readFile(resolvedPlanPath, 'utf8');
+      const sourceKind: 'plan' | 'prompt' | 'doc' = planFile ? 'plan' : docFile ? 'doc' : 'prompt';
+      let planText = '';
+      if (promptArg) {
+        planText = promptArg;
+      } else {
+        const resolvedPlanPath = resolvePath((planFile || docFile)!);
+        planText = typeof options.readTextFile === 'function'
+          ? await options.readTextFile(resolvedPlanPath)
+          : await (await import('node:fs/promises')).readFile(resolvedPlanPath, 'utf8');
+      }
+      const waiverObligation = getArgValue('--waiver-obligation');
+      const waiverApprovalRef = getArgValue('--approval-ref') || kernelEnv.MOON_RELAY_KERNEL_OPERATOR_APPROVAL_REF || null;
+      const waiverReason = getArgValue('--waiver-reason') || 'Environment-constrained waiver';
+      const waivers = waiverObligation && waiverApprovalRef
+        ? [{ obligationId: waiverObligation, reason: waiverReason, approvalReceipt: waiverApprovalRef }]
+        : undefined;
+      const resumeAnswer = getArgValue('--answer');
+      const interactivePrompt = typeof options.promptUser === 'function'
+        ? options.promptUser
+        : (process.stdin.isTTY && !json
+            ? async (question: string): Promise<string | null> => {
+                const { createInterface } = await import('node:readline/promises');
+                const rl = createInterface({ input: process.stdin, output: process.stderr });
+                try {
+                  const answer = (await rl.question(`${question}\n> `)).trim();
+                  return answer || null;
+                } finally {
+                  rl.close();
+                }
+              }
+            : null);
       const cp = await openControlPlane();
       try {
-        const { runKernelPlanSession } = await import('../../host/kernel/plan-runner.js');
-        const planResult = await runKernelPlanSession({
+        const { runHostSessionLoop } = await import('../../host/kernel/plan-runner.js');
+        const planResult = await runHostSessionLoop({
           controlPlane: cp,
           projectRoot,
           runtimeHome: effectiveRuntimeHome || resolveKernelRuntimeHome({ env: kernelEnv }),
           planText,
+          sourceKind,
+          assumeDefaults: args.includes('--assume-defaults'),
+          ...(resumeAnswer ? { resumeAnswer } : {}),
           explicitRunId,
           envRunId: kernelEnv.MOON_RELAY_KERNEL_RUN_ID || null,
           invocationIntent,
@@ -674,16 +717,38 @@ try {
           model: getArgValue('--model'),
           effort: getArgValue('--effort'),
           ...(getArgValue('--max-turns') ? { maxTurns: Number(getArgValue('--max-turns')) } : {}),
+          ...(waivers ? { waivers } : {}),
+          ...(interactivePrompt
+            ? {
+                onBlockedInput: async ({ reason, guidance, ambiguities }) => {
+                  const promptText = [
+                    `[Moon Relay Kernel] Input required (${reason})`,
+                    ...(guidance ? [guidance] : []),
+                    ...(ambiguities && ambiguities.length > 0
+                      ? ambiguities.map((a) => `- ${a.question}`)
+                      : []),
+                  ].join('\n');
+                  const answer = await interactivePrompt(promptText);
+                  if (!answer || !answer.trim()) return { resume: false };
+                  return { resume: true, answer: answer.trim() };
+                },
+              }
+            : {}),
           ...(options.planTransportOptions ? { transportOptions: options.planTransportOptions } : {}),
         });
         emitOutput(
           json
             ? JSON.stringify(planResult)
-            : Object.entries(planResult)
-                .map(([k, v]) => `${k}: ${typeof v === 'object' ? JSON.stringify(v) : v}`)
-                .join('\n'),
+            : [
+                `runId: ${planResult.runId}`,
+                `status: ${planResult.status}${planResult.completionQuality ? ` (${planResult.completionQuality})` : ''}`,
+                ...(planResult.failureCode ? [`failureCode: ${planResult.failureCode}`] : []),
+                `objective: ${planResult.objective}`,
+                '',
+                planResult.checklistText,
+              ].join('\n'),
         );
-        if (planResult.status === 'blocked' || planResult.status === 'failed') {
+        if (planResult.status === 'blocked' || planResult.status === 'failed' || planResult.status === 'evidence-failed') {
           exitCode = 1;
         }
       } finally {

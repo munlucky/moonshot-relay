@@ -204,7 +204,7 @@
       "name": "moon-relay-kernel",
       "path": "skills/moon-relay-kernel",
       "source": "canonical",
-      "contentHash": "296f8956f80fd01717c6744f89a74c19cf29784b7b5f76b535bb3bbdfd455436",
+      "contentHash": "585aa01e0533f2edeec8830d9ea562a0a1fc48638e825bf90ceba8c9981537a5",
       "license": "MIT",
       "stages": [],
       "permissions": [

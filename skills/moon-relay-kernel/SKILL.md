@@ -9,8 +9,8 @@ description: Default provider-neutral command-skill entrypoint for Moon Relay Ke
 Bind the current project/worktree to Moon Relay Kernel, execute the active bounded work unit, and continue until the Kernel returns authoritative completion. For a non-kernel track return `wrong_harness` without mutating the repository.
 
 ## Entry
-- `kernel next [--contract-json <file>]` or MCP `kernel_next` starts or resumes a Run and returns the current semantic contract and work unit.
-- `kernel report [--report-json <file>]` or MCP `kernel_report` submits the work result and requested verifications. Consume the returned `next` continuation instead of issuing an extra advance call.
+- Foreground Host loop (default for plan/prompt/doc execution): `moon-relay-kernel next --plan <file> | --prompt <text> | --doc <file> [--project-root <path>] [--assume-defaults]`. The Host owns intake, Step Ledger binding, fresh-session turns (`thread/start`), handoff + Dead-End Journal persistence, usage receipts, evidence plan binding, and Trust Authority checklist output; the model only develops and tests the product and returns the 3-field status JSON (`turn_done` / `blocked` / `needs_input`).
+- Direct CLI/MCP adapter (for explicit contract callers): `kernel next [--contract-json <file>]` or MCP `kernel_next` starts or resumes a Run and returns the current semantic contract and work unit; `kernel report [--report-json <file>]` or MCP `kernel_report` submits the work result and requested verifications. Consume the returned `next` continuation instead of issuing an extra advance call.
 - On the first MCP call, send semantic contract data: objective, acceptance, constraints, non-goals, and known bounded mutation scope. Kernel owns internal acceptance IDs, obligation wiring, revisions, and digests.
 - Omit unknown scope instead of declaring an empty allowlist. A fresh session requires an explicit contract or existing Host binding.
 

@@ -407,6 +407,9 @@ export const normalizeTaskContract = (
       || contract.risk?.[flag] === true;
     if (value) flags[flag] = true;
   }
+  if (contract.flags?.provisionalStepScope === true) {
+    flags.provisionalStepScope = true;
+  }
   const rawCompletionPredicate = contract.completionPredicate || contract.requiredOutcomes;
   const completionPredicateInput = Array.isArray(rawCompletionPredicate)
     ? rawCompletionPredicate

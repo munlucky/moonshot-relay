@@ -433,9 +433,10 @@ export const validateDeclaredSteps = ({
     const allowedPaths = Array.isArray(rawPaths)
       ? normalizeBoundedPaths({ paths: rawPaths, projectRoot, resolveRealpath, checkExists, lstatPath })
       : [];
+    const provisionalStepScope = contract.flags?.provisionalStepScope === true && contract.strictBoundedScope !== true;
     const scope = classifyWorkUnitScope({
       allowedPaths,
-      strict: contract.strictBoundedScope === true || step.strictBoundedScope === true || isImplementationTask,
+      strict: contract.strictBoundedScope === true || step.strictBoundedScope === true || (isImplementationTask && !provisionalStepScope),
     });
     if (isImplementationTask && !scope.valid) {
       throw fail(scope.errorCode, scope.message, { ...details, stepId, scope }, scope.nextAction);
