@@ -143,6 +143,7 @@ export class LoopRunner {
   }
 
   async startRun(input: StartRunInput): Promise<LoopRunResult> {
+    this.gateway.resetLoopWindow();
     const runId = input.runId?.trim() || `run-${crypto.randomUUID().slice(0, 8)}`;
     const firstSlice = input.contract.slices[0];
     if (!firstSlice) {
@@ -199,6 +200,7 @@ export class LoopRunner {
   }
 
   async resumeRun(input: ResumeRunInput): Promise<LoopRunResult> {
+    this.gateway.resetLoopWindow();
     const initialSnapshot = this.store.getRunSnapshot(input.runId);
     if (!initialSnapshot) {
       throw new Error(`run_not_found:${input.runId}`);
@@ -407,6 +409,7 @@ export class LoopRunner {
       || run.needsJevOnResume
     ) {
       const isBlockedResume = run.status === 'paused_blocked';
+      const isBudgetJevResume = run.status === 'halted_budget' && run.needsJevOnResume;
       const previousBlockReason = run.haltReason?.trim() || 'unspecified_blocker';
       const lastAttempt = initialSnapshot.attempts[initialSnapshot.attempts.length - 1] ?? null;
       const lastVerifications = lastAttempt
@@ -419,7 +422,11 @@ export class LoopRunner {
         needsJevOnResume: false,
       });
       pendingJev = {
-        trigger: isBlockedResume ? 'resumed_from_blocked' : 'resumed_judge_retry',
+        trigger: isBlockedResume
+          ? 'resumed_from_blocked'
+          : isBudgetJevResume
+            ? 'resumed_after_budget_halt'
+            : 'resumed_judge_retry',
         slice: activeSlice,
         attemptId: lastAttempt?.attemptId ?? null,
         attemptCommitSha: lastAttempt?.facts.attemptCommitSha ?? worktree.getHeadSha(),
@@ -432,7 +439,9 @@ export class LoopRunner {
         contextTokens: lastAttempt?.facts.usage?.contextTokens ?? null,
         directive: isBlockedResume
           ? `Run was previously paused with block reason: "${previousBlockReason}". Operator requested resume without guaranteeing external resolution. Inspect current state and choose continue_session, new_session, ask_user, or pause_blocked if still blocked.`
-          : 'Jev judgment previously failed transiently. Re-inspect the preserved state and choose the next action.',
+          : isBudgetJevResume
+            ? 'Run previously halted on continuous-loop budget before Jev judgment. Re-inspect the preserved state and choose the next action.'
+            : 'Jev judgment previously failed transiently. Re-inspect the preserved state and choose the next action.',
       };
     } else {
       this.store.updateRunState({
@@ -1059,6 +1068,7 @@ export class LoopRunner {
         runId: input.runId,
         status: 'halted_budget',
         haltReason: outcome.reason,
+        needsJevOnResume: true,
       });
       return { continueLoop: false, decision: null };
     }

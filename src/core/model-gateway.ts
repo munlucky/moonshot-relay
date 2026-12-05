@@ -27,14 +27,24 @@ export interface ModelGatewayOptions {
 /**
  * Single shared execution boundary for ALL model invocations
  * (coding worker turns, Jev judgment calls, and Jev retries).
+ *
+ * Enforces budget limits per continuous loop invocation (`run` / `resume`)
+ * while preserving cumulative call counts in RunStore for observability.
  */
 export class ModelGateway {
   private readonly store: RunStore;
   readonly budget: BudgetPolicy;
+  private loopTotalCalls = 0;
+  private readonly loopSliceCalls = new Map<string, number>();
 
   constructor(options: ModelGatewayOptions) {
     this.store = options.store;
     this.budget = createDefaultBudgetPolicy(options.budget);
+  }
+
+  resetLoopWindow(): void {
+    this.loopTotalCalls = 0;
+    this.loopSliceCalls.clear();
   }
 
   async invoke<T>(
@@ -42,7 +52,11 @@ export class ModelGateway {
     fn: () => Promise<T>,
   ): Promise<ModelGatewayOutcome<T>> {
     const counts = this.store.getModelCallCounts(input.runId, input.sliceId);
-    if (counts.totalModelCalls >= this.budget.maxTotalModelCalls) {
+    const currentLoopSliceCalls = input.sliceId !== null
+      ? (this.loopSliceCalls.get(input.sliceId) ?? 0)
+      : 0;
+
+    if (this.loopTotalCalls >= this.budget.maxTotalModelCalls) {
       return {
         allowed: false,
         reason: 'max_total_model_calls_exceeded',
@@ -50,13 +64,18 @@ export class ModelGateway {
         sliceModelCalls: counts.sliceModelCalls,
       };
     }
-    if (input.sliceId !== null && counts.sliceModelCalls >= this.budget.maxSliceModelCalls) {
+    if (input.sliceId !== null && currentLoopSliceCalls >= this.budget.maxSliceModelCalls) {
       return {
         allowed: false,
         reason: 'max_slice_model_calls_exceeded',
         totalModelCalls: counts.totalModelCalls,
         sliceModelCalls: counts.sliceModelCalls,
       };
+    }
+
+    this.loopTotalCalls += 1;
+    if (input.sliceId !== null) {
+      this.loopSliceCalls.set(input.sliceId, currentLoopSliceCalls + 1);
     }
 
     const updated = this.store.incrementModelCall(input.runId, input.sliceId);

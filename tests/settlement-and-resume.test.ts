@@ -534,3 +534,188 @@ test('FinalGate unsettled resume (--confirm-settled) -> Jev ask_user -> resume -
     'initial-done\naudit-trailer-added',
   );
 });
+
+test('Budget halt resume: resumeRun starts a fresh continuous-loop budget window while preserving cumulative counts and Jev resume integrity', async (t) => {
+  // Case A: halted_budget right before a worker turn -> resumeRun continues and completes
+  {
+    const repo = await createRepo('relay-budget-worker-repo-');
+    const stateDir = await mkdtemp(path.join(os.tmpdir(), 'relay-budget-worker-state-'));
+    const store = new RunStore(path.join(stateDir, 'relay.sqlite'));
+    t.after(async () => {
+      store.close();
+      await safeRm(stateDir);
+      await safeRm(repo);
+    });
+
+    const contract = normalizeTaskContract({
+      taskId: 'budget-worker-resume',
+      objective: 'Complete slice across budget-halted resume',
+      slices: [{ sliceId: 's1', objective: 'Write final value.txt', verificationCommands: [PASS_CMD] }],
+      finalGateCommands: [PASS_CMD],
+    });
+
+    let workerCalls = 0;
+    const runner = new LoopRunner({
+      store,
+      budget: { maxSliceModelCalls: 1, maxTotalModelCalls: 1 },
+      adapter: {
+        async runTurn(req) {
+          workerCalls += 1;
+          if (workerCalls === 1) {
+            await writeFile(path.join(req.cwd, 'value.txt'), 'step-1');
+            return {
+              runId: req.runId,
+              status: 'completed',
+              turnSettled: true,
+              threadId: 'thread-b1',
+              turnId: 'turn-1',
+              signalStatus: 'valid',
+              signal: { status: 'continue', summary: 'Need one more turn to finalize' },
+              rawMessage: null,
+              usage: { inputTokens: 10, outputTokens: 5, cachedInputTokens: 0, contextTokens: 100 },
+              executionError: null,
+            };
+          }
+          await writeFile(path.join(req.cwd, 'value.txt'), 'step-2-done');
+          return readyOutcome(req, workerCalls);
+        },
+      },
+      jevJudge: {
+        async judge() {
+          return { action: 'continue_session', directive: 'Continue' };
+        },
+      },
+    });
+
+    const halted = await runner.startRun({
+      runId: 'run-budget-worker',
+      repoRoot: repo,
+      contract,
+      worktreesRoot: path.join(stateDir, 'wt'),
+    });
+    assert.equal(halted.status, 'halted_budget');
+    assert.equal(halted.haltReason, 'max_total_model_calls_exceeded');
+    assert.equal(halted.snapshot.run.totalModelCalls, 1);
+    assert.equal(halted.snapshot.run.needsJevOnResume, false);
+
+    const resumed = await runner.resumeRun({
+      runId: 'run-budget-worker',
+      landToTargetBranch: true,
+    });
+    assert.equal(resumed.status, 'completed');
+    assert.equal(resumed.landed, true);
+    assert.equal(resumed.workerTurnsExecuted, 1);
+    assert.equal(resumed.snapshot.run.totalModelCalls, 2);
+    assert.equal(resumed.snapshot.slices[0]?.modelCalls, 2);
+    assert.equal((await readFile(path.join(repo, 'value.txt'), 'utf8')).replace(/\r\n/g, '\n'), 'step-2-done');
+  }
+
+  // Case B: halted_budget right before a Jev call -> needsJevOnResume=true and resume invokes Jev first
+  {
+    const repo = await createRepo('relay-budget-jev-repo-');
+    const stateDir = await mkdtemp(path.join(os.tmpdir(), 'relay-budget-jev-state-'));
+    const store = new RunStore(path.join(stateDir, 'relay.sqlite'));
+    t.after(async () => {
+      store.close();
+      await safeRm(stateDir);
+      await safeRm(repo);
+    });
+
+    const contract = normalizeTaskContract({
+      taskId: 'budget-jev-resume',
+      objective: 'Resume at Jev when budget halted right before Jev call',
+      slices: [{ sliceId: 's1', objective: 'Write verified value.txt', verificationCommands: [PASS_CMD] }],
+      finalGateCommands: [PASS_CMD],
+    });
+
+    const events: string[] = [];
+    let jevTriggers: string[] = [];
+    let workerCalls = 0;
+
+    const runner = new LoopRunner({
+      store,
+      budget: { maxSliceModelCalls: 1, maxTotalModelCalls: 2 },
+      adapter: {
+        async runTurn(req) {
+          workerCalls += 1;
+          events.push(`worker:${workerCalls}`);
+          if (workerCalls === 1) {
+            return {
+              runId: req.runId,
+              status: 'failed',
+              turnSettled: true,
+              threadId: 'thread-bj',
+              turnId: 'turn-1',
+              signalStatus: 'missing',
+              signal: null,
+              rawMessage: 'timeout',
+              usage: null,
+              executionError: { code: 'turn_timeout', message: 'timed out' },
+            };
+          }
+          await writeFile(path.join(req.cwd, 'value.txt'), 'recovered-after-jev');
+          return readyOutcome(req, workerCalls);
+        },
+      },
+      jevJudge: {
+        async judge(req) {
+          events.push('jev');
+          jevTriggers.push(req.context.trigger ?? 'none');
+          return {
+            action: 'new_session',
+            workspace: 'keep',
+            directive: 'Recover from prior timeout and complete value.txt.',
+          };
+        },
+      },
+    });
+
+    const halted = await runner.startRun({
+      runId: 'run-budget-jev',
+      repoRoot: repo,
+      contract,
+      worktreesRoot: path.join(stateDir, 'wt'),
+    });
+    assert.equal(halted.status, 'halted_budget');
+    assert.equal(halted.haltReason, 'max_slice_model_calls_exceeded');
+    assert.equal(halted.snapshot.run.needsJevOnResume, true);
+    assert.deepEqual(events, ['worker:1']);
+
+    // Resume with budget 2 so Jev (1) + worker (1) complete in one loop
+    const resumedRunner = new LoopRunner({
+      store,
+      budget: { maxSliceModelCalls: 2, maxTotalModelCalls: 4 },
+      adapter: {
+        async runTurn(req) {
+          workerCalls += 1;
+          events.push(`worker:${workerCalls}`);
+          await writeFile(path.join(req.cwd, 'value.txt'), 'recovered-after-jev');
+          return readyOutcome(req, workerCalls);
+        },
+      },
+      jevJudge: {
+        async judge(req) {
+          events.push('jev');
+          jevTriggers.push(req.context.trigger ?? 'none');
+          return {
+            action: 'new_session',
+            workspace: 'keep',
+            directive: 'Recover from prior timeout and complete value.txt.',
+          };
+        },
+      },
+    });
+
+    const resumed = await resumedRunner.resumeRun({
+      runId: 'run-budget-jev',
+      landToTargetBranch: true,
+    });
+    assert.equal(resumed.status, 'completed');
+    assert.equal(resumed.landed, true);
+    assert.deepEqual(events, ['worker:1', 'jev', 'worker:2']);
+    assert.deepEqual(jevTriggers, ['resumed_after_budget_halt']);
+    assert.equal(resumed.snapshot.run.totalModelCalls, 3);
+    assert.equal(resumed.snapshot.slices[0]?.modelCalls, 3);
+    assert.equal((await readFile(path.join(repo, 'value.txt'), 'utf8')).replace(/\r\n/g, '\n'), 'recovered-after-jev');
+  }
+});

@@ -190,5 +190,17 @@ test('ModelGateway & RunContext: shared budget gate counts all model calls and R
   assert.equal(call3.allowed, false);
   if (!call3.allowed) {
     assert.equal(call3.reason, 'max_slice_model_calls_exceeded');
+    assert.equal(call3.totalModelCalls, 2);
+    assert.equal(call3.sliceModelCalls, 2);
+  }
+
+  // Starting a new continuous loop window (e.g. human-approved resume) allows new calls
+  // while preserving cumulative counts in RunStore.
+  gateway.resetLoopWindow();
+  const call4 = await gateway.invoke({ runId: 'gw-run', sliceId: 's1' }, async () => 'resumed-worker');
+  assert.equal(call4.allowed, true);
+  if (call4.allowed) {
+    assert.equal(call4.totalModelCalls, 3);
+    assert.equal(call4.sliceModelCalls, 3);
   }
 });
