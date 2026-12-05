@@ -1,32 +1,118 @@
-# Moonshot Relay v2
+# Moonshot Relay
 
-Lightweight autonomous execution harness centered on **Fact Collection → Jev Judgment Module → Thin Deterministic Orchestrator**.
+**AI 코딩 에이전트가 작업하고, 결과를 확인하고, 다음 시도를 이어가도록.**
 
-See [docs/SOT.md](./docs/SOT.md) for constitutional principles and [docs/STRATEGY.md](./docs/STRATEGY.md) for the architecture and execution loop.
+Moonshot Relay는 코딩 에이전트의 실행과 복구를 연결하는 경량 하네스입니다. 작업 목표와 검증 기준을 주면, 에이전트가 전용 작업 공간에서 코드를 수정합니다. 실행이 실패하거나 판단이 필요하면 Jev 판단 모듈이 현재 상태를 조사하고 다음 행동을 선택합니다.
 
-## Requirements
+[빠른 시작](#빠른-시작) · [사용 가이드](docs/USAGE.md) · [설계 원칙](docs/SOT.md) · [로드맵](docs/STRATEGY.md)
 
-- Node.js `>=24` (uses built-in `node:sqlite` and `node:test`)
-- Git `>=2.30`
+> **v2는 초기 개발 단계입니다.** Codex 기반 실행·복구 루프를 구현했습니다. 실제 모델을 사용한 작업 완료율과 비용·성능 평가는 다음 단계입니다.
 
-## Development
+## 왜 Moonshot Relay인가요?
 
-```bash
+코딩 에이전트를 오래 실행하는 것만으로 작업이 끝나지는 않습니다. 실패한 결과를 읽고, 기존 접근을 유지할지 바꿀지 판단하고, 중단된 작업을 이어갈 수 있어야 합니다.
+
+Moonshot Relay는 이 반복을 하나의 흐름으로 연결합니다. 오류마다 복구 규칙을 추가하는 대신, 모델에 관측 사실을 제공하고 다음 행동을 판단하게 합니다. 하네스는 그 결정을 실행하고 결과를 다시 확인합니다.
+
+```text
+목표 설정 → 코드 작성 → 결과 확인 → 다음 행동 판단
+                ↑                       │
+                └──── 수정·재시도 ──────┘
+                         │
+                     검증 후 완료
+```
+
+## 주요 기능
+
+- **작업 공간 분리** — 작업별 Git Worktree에서 실행하고 시도 결과를 커밋으로 보존합니다.
+- **상황에 따른 복구** — Jev가 현재 코드를 읽고 계속 진행, 새 세션, 체크포인트 복원, 질문 또는 대기를 선택합니다.
+- **중단 후 이어가기** — 실행 상태를 저장하고, 재개 시 필요한 문맥과 사용자 답변을 다음 작업에 전달합니다.
+- **검증 기준에 따른 완료** — 워커의 완료 신호를 받은 뒤 하네스가 지정된 검증 명령을 실행합니다.
+- **명시적 결과 반영** — 결과 커밋을 먼저 확인하고, 필요할 때 대상 브랜치에 반영할 수 있습니다.
+- **공유 호출 예산** — 워커와 판단 모듈의 호출을 같은 예산으로 관리합니다.
+
+현재 워커는 **Codex**를 지원합니다. Jev는 읽기 전용으로 상태를 조사하는 판단 역할이며, 기본 구현도 Codex를 사용합니다.
+
+## 빠른 시작
+
+### 1. 준비
+
+Node.js 24 이상, Git, 인증과 모델 설정을 완료한 Codex가 필요합니다. `codex` 실행 파일은 `PATH`에서 찾을 수 있어야 합니다.
+
+```sh
+git clone https://github.com/munlucky/moonshot-relay.git
+cd moonshot-relay
 npm ci
-npm run typecheck
 npm run build
+```
+
+### 2. 작업 정의
+
+작업 계약은 다음 세 파일로 구성합니다.
+
+| 파일 | 작성할 내용 |
+| --- | --- |
+| `SOT.md` | 무엇을 만들고 어떤 조건을 만족해야 하는지 |
+| `ExecPlan.md` | 작업을 어떤 단위로 진행할지 |
+| `verification-contract.yaml` | 결과를 확인할 명령 |
+
+[복사해서 사용할 수 있는 계약 예시](docs/USAGE.md#작업-계약-작성)에서 시작하세요. 대상 프로젝트는 커밋이 있는 Git 저장소여야 합니다.
+
+### 3. 실행
+
+아래 경로를 대상 프로젝트와 계약 디렉터리로 바꿉니다. 명령은 Moonshot Relay 저장소에서 실행합니다.
+
+```sh
+npm run relay -- run --repo /path/to/project --contract /path/to/task --run-id first-run
+```
+
+기본 실행은 결과 커밋을 만들고 대상 브랜치에 자동 반영하지 않습니다. 상태를 확인하거나 중단된 작업을 이어갈 수 있습니다.
+
+```sh
+npm run relay -- status --run-id first-run
+npm run relay -- resume --run-id first-run
+```
+
+사용자 답변, 종료 확인, 브랜치 반영과 모델 선택은 [사용 가이드](docs/USAGE.md#중단과-재개)를 참고하세요. 전체 CLI 옵션은 다음 명령으로 확인합니다.
+
+```sh
+npm run relay -- --help
+```
+
+## 설계 철학
+
+**적은 규칙, 충분한 사실, 명확한 책임.**
+
+코딩 워커는 구현에 집중합니다. Jev는 실패와 전환 시 다음 행동을 판단합니다. 오케스트레이터는 문맥을 전달하고, 결정을 집행하고, 결과를 기록합니다.
+
+작업 공간 격리, 실행 종료 확인, 호출 예산과 검증은 코드가 담당합니다. 문제 해결 전략은 모델이 선택합니다. 특정 프로젝트나 오류에 맞춘 예외 규칙을 공유 하네스에 쌓지 않는 것이 목표입니다.
+
+자세한 책임 경계는 [SOT](docs/SOT.md)에 정리했습니다.
+
+## 프로젝트 상태와 로드맵
+
+| 단계 | 범위 | 상태 |
+| --- | --- | --- |
+| M1 | Codex 실행·복구, Jev 판단, 중단 재개, 검증·결과 반영 | 구현 및 자동 테스트 완료 |
+| M2 | 다중 작업, 직렬 결과 반영 큐, Claude 워커 | 계획 |
+| M3 | 변경 영향에 따른 검증 연결 | 계획 |
+| M4 | 실측 기반 정책 개선과 온디맨드 스킬 | 계획 |
+
+2026-12-05 기준 타입 검사·빌드와 자동 테스트 14개가 통과했습니다. 테스트는 실제 실행 루프·Git·SQLite와 모델 테스트 대역을 사용합니다. 실모델의 자율 판단 품질과 전체 작업 성능은 아직 검증하지 않았습니다.
+
+현재 `main`은 v2 전용입니다. 이전 구현은 `archive/v1-final`과 `archive/v2-m1-prototype` 브랜치·태그에 보존돼 있습니다.
+
+## 기여하기
+
+실제 사용 사례, 재현 가능한 문제 보고, 문서 개선과 작은 수정 제안을 환영합니다.
+
+- 문제를 보고할 때 실행 환경, 재현 순서, 기대 결과와 실제 결과를 포함해 주세요. 인증 정보와 개인 데이터는 제외해 주세요.
+- 동작을 변경할 때는 [설계 원칙](docs/SOT.md)을 먼저 확인해 주세요. 기존 책임 경계를 재사용하고, 오류별 예외 규칙은 최소화해 주세요.
+- 코드 변경 후 다음 검증을 실행해 주세요. `npm test`에는 빌드가 포함됩니다.
+
+```sh
+npm run typecheck
 npm test
 ```
 
-## CLI Usage
-
-```bash
-# Start a new run against a target repository and contract directory (SOT.md, ExecPlan.md, verification-contract.yaml)
-npm run relay -- run --repo <dir> --contract <dir> [--state-dir <dir>] [--run-id <id>] [--model <id>] [--effort <level>] [--land] [--target-branch <branch>] [--json]
-
-# Resume a paused or halted run
-npm run relay -- resume --run-id <id> [--state-dir <dir>] [--answer <text>] [--confirm-settled] [--model <id>] [--effort <level>] [--land] [--json]
-
-# Inspect run status
-npm run relay -- status [--run-id <id>] [--state-dir <dir>] [--json]
-```
+설계와 후속 작업의 세부 범위는 [전략서](docs/STRATEGY.md), 실행 방법은 [사용 가이드](docs/USAGE.md)를 참고하세요.

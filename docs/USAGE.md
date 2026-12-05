@@ -1,0 +1,163 @@
+# Moonshot Relay v2 사용 가이드
+
+모델이 작업 결과를 관측하고 다음 행동을 판단하는 경량 실행 하네스입니다. Codex 워커가 구현을 수행하고, Jev 판단 모듈이 실패·질문·세션 전환·복구 방향을 결정합니다. 오케스트레이터는 사실 수집, 결정 집행, 원장 기록과 Host 검증을 담당합니다.
+
+**설계 기준: 모델이 정확한 사실을 받고, 판단하고, 행동하고, 다시 관측할 수 있는가.**
+
+오류별 복구 규칙과 정적 복원 fallback을 늘리지 않습니다. 코드가 강제하는 경계는 작업 공간 격리, 실행 종료 확인, 공유 모델 호출 예산, 객관 검증에 집중합니다.
+
+## 현재 상태
+
+**M1 실행·복구 루프 구현 완료, 실모델 적용·평가 단계입니다.** v2 전체 로드맵의 완료를 의미하지 않습니다.
+
+- `main`과 루트 `src/`는 v2 전용 구조입니다. 이전 구현은 아카이브 브랜치·태그로 보존합니다.
+- Codex 워커 실행·세션 재개, Jev 판단, 선택적 체크포인트 복원, 사용자 질문·답변, 중단 후 재개를 지원합니다.
+- 전용 Git Worktree, 시도 커밋, SQLite 원장, Host 검증, 최종 스쿼시와 대상 브랜치 반영을 지원합니다.
+- 2026-12-05 확인 기준: 타입 검사·빌드·자동 테스트 **14/14 통과**. 실제 루프·Git·SQLite와 모델 테스트 대역을 사용한 결과입니다.
+- 실제 Codex 모델을 사용한 전체 작업의 자율 판단 품질, 완료율, 시간·비용은 아직 검증하지 않았습니다.
+
+## 실행 구조
+
+```text
+작업 계약 → Codex 워커 → 실행·Git 사실 수집
+                         ├─ 계속 작업 → 워커
+                         ├─ 준비 완료 → Host 검증 → 다음 슬라이스 / 최종 검증
+                         └─ 실패·질문·모호한 결과 → Jev 판단
+                                                  ↓
+                          세션 유지 / 새 세션 / 선택 복원 / 사용자 질문 / 대기
+                                                  ↓
+                                           실행 → 다시 관측
+```
+
+| 구성 | 책임 |
+| --- | --- |
+| 코딩 워커 | 전용 Worktree에서 구현하고 `continue`, `ready`, `question` 신호 반환 |
+| 팩트 수집 | 실행 오류, Git 변경, 검증 출력·종료 여부, 문맥 사용량 수집 |
+| Jev | 읽기 전용 조사 후 다음 행동 선택. 기본 구현은 Codex 사용 |
+| 오케스트레이터 | 공통 문맥 전달, Jev 결정 집행, 원장 기록, Host 검증과 완료 처리 |
+
+워커와 Jev 호출은 재시도를 포함해 같은 예산 경계를 통과합니다. 현재 기본 상한은 슬라이스당 12회, 실행당 40회입니다. CLI에 예산 변경 옵션은 없으며, 프로그램에서 `LoopRunner`를 구성할 때 변경할 수 있습니다.
+
+## 준비와 빌드
+
+- Node.js `>=24`: 내장 `node:sqlite`, `node:test` 사용
+- Git: 커밋이 있는 대상 저장소와 커밋 작성자 설정 필요
+- 실모델 실행: `PATH`에서 찾을 수 있는 Codex 실행 파일과 사용 가능한 인증·모델 설정 필요. 어댑터는 `codex app-server`를 실행합니다.
+
+저장소 루트에서 실행합니다.
+
+```powershell
+npm ci
+npm run typecheck
+npm run build
+npm run relay -- --help
+```
+
+전체 자동 테스트는 `npm test`로 실행합니다. 이 명령에는 빌드가 포함됩니다. 소스를 변경한 뒤 CLI를 실행하려면 다시 빌드합니다.
+
+## 작업 계약 작성
+
+`--contract`로 지정한 디렉터리에 다음 세 파일을 둡니다. 이 작업별 `SOT.md`는 하네스의 설계 원칙을 담은 `docs/SOT.md`와 별개입니다. 현재 파서가 인식하는 아래 영문 제목과 키를 사용하고, 본문은 한국어로 작성할 수 있습니다.
+
+**SOT.md**
+
+```markdown
+## Objective
+greeting.txt에 hello를 기록한다.
+
+## Acceptance Criteria
+- greeting.txt의 내용을 trim한 값이 hello다.
+
+## Constraints
+- 외부 패키지를 추가하지 않는다.
+
+## Non-Goals
+- 사용자 인터페이스는 만들지 않는다.
+```
+
+**ExecPlan.md**
+
+```markdown
+## Slice 1: greeting — 인사 파일 작성
+- objective: greeting.txt를 생성한다.
+- targetPaths: greeting.txt
+- independentBoundary: false
+```
+
+**verification-contract.yaml**
+
+```yaml
+taskId: greeting-example
+slices:
+  greeting:
+    commands:
+      - node -e "if(require('fs').readFileSync('greeting.txt','utf8').trim()!=='hello')process.exit(1)"
+finalGate:
+  commands:
+    - node -e "if(require('fs').readFileSync('greeting.txt','utf8').trim()!=='hello')process.exit(1)"
+```
+
+검증 명령은 실행 Worktree에서 동작합니다. 슬라이스 ID는 두 계약 파일에서 일치해야 합니다. 빈 검증 목록을 사용하려면 해당 항목에 `skipVerification: true`를 명시합니다. 현재 로더는 `finalGate` 자체가 없으면 최종 검증을 생략하므로, 최종 검증이 필요한 작업은 위처럼 명시합니다.
+
+## 실행과 상태 확인
+
+경로와 실행 ID를 작업에 맞게 바꿉니다. 아래 상태 디렉터리는 실행과 재개에서 동일하게 사용합니다.
+
+```powershell
+npm run relay -- run --repo C:/dev/target-project --contract C:/dev/task-contract --state-dir C:/dev/relay-v2-state --run-id greeting-001
+npm run relay -- status --run-id greeting-001 --state-dir C:/dev/relay-v2-state
+```
+
+| 옵션 | 동작 |
+| --- | --- |
+| `--model <id>`, `--effort <level>` | 워커와 Jev에 전달. 재개 시 생략하면 원장의 값을 계승 |
+| `--state-dir <dir>` | 원장과 실행 Worktree 저장 위치 |
+| `--json` | 결과를 한 줄 JSON으로 출력 |
+| `run --target-branch <branch>` | 최종 반영 대상 브랜치 지정 |
+| `--land` | 완료 결과를 대상 브랜치에 반영 요청 |
+
+상태 경로의 우선순위는 `--state-dir` → `MOONSHOT_RELAY_HOME` → `MOON_RELAY_HOME` → `~/.moonshot-relay`입니다. 그 아래에 `relay.sqlite`와 `worktrees/`를 저장합니다.
+
+`--land`를 생략하면 결과 커밋을 만들고 대상 브랜치에는 반영하지 않습니다. `completed`와 `landed`는 별개입니다. 반영하지 못한 경우 `finalCommitSha`와 `landReason`을 확인합니다. CLI는 완료 전 대기·중단 상태에도 종료 코드 1을 반환하므로 `status`와 `haltReason`을 함께 확인합니다.
+
+## 중단과 재개
+
+| 상태 | 다음 동작 |
+| --- | --- |
+| `paused_clarification` | Jev의 질문을 확인하고 `resume --answer`로 답변. 질문과 답변을 함께 워커에 전달 |
+| `paused_blocked` | 재개 요청 시 차단 사유와 현재 상태를 Jev가 다시 판단 |
+| `paused_judge_unavailable` | 재개 시 보존된 상태로 Jev 판단부터 다시 시도 |
+| `halted_unsettled` | 종료 미확인 상태. 일반 재개는 읽기 전용 Jev 조사만 수행. 이전 실행의 종료를 확인한 후 `--confirm-settled` 사용 |
+| `halted_budget` | 모델 호출 예산 소진. 단순 재개로 예산이 초기화되지 않음 |
+| `completed` | `finalCommitSha`와 `landed` 확인. 필요하면 `resume --land`로 반영 요청 |
+
+```powershell
+# 일반 재개
+npm run relay -- resume --run-id greeting-001 --state-dir C:/dev/relay-v2-state
+
+# 사용자 질문에 답변
+npm run relay -- resume --run-id greeting-001 --state-dir C:/dev/relay-v2-state --answer "네, 요청한 내용을 추가하세요"
+
+# 이전 실행의 종료를 확인한 후 재개
+npm run relay -- resume --run-id greeting-001 --state-dir C:/dev/relay-v2-state --confirm-settled
+
+# 완료 결과 반영
+npm run relay -- resume --run-id greeting-001 --state-dir C:/dev/relay-v2-state --land
+```
+
+최종 검증 단계에서 Jev의 워커 지시나 사용자 답변이 생기면 워커 실행으로 돌아갑니다. 워커 행동이 없는 최종 검증 직접 재개는 불필요한 모델 호출 없이 진행합니다.
+
+## 문서와 소스
+
+- [SOT](SOT.md): 최상위 설계 원칙과 책임 경계
+- [전략 및 로드맵](STRATEGY.md): M1과 후속 마일스톤
+- [M1 재개 개선 가이드](M1-RESUME-IMPROVEMENT-GUIDE.md): 재개 경계의 수정 근거와 회귀 검증
+- `src/contracts/`: 작업·워커 계약과 정책
+- `src/adapters/`: Codex App-Server 연동
+- `src/core/`: 사실 수집, Jev, 문맥, 모델 호출 예산, 실행 루프
+- `src/workspace/`, `src/storage/`: Git Worktree와 SQLite 원장
+- `src/cli/`, `tests/`: CLI와 자동 검증
+
+후속 계획은 M2의 다중 작업·직렬 랜딩 큐·Claude 어댑터, M3의 변경 영향 기반 검증, M4의 실측 기반 정책·온디맨드 스킬 정리입니다. 현재 제공 기능과 구분하며, 세부 범위는 전략서를 따릅니다.
+
+이전 구현은 `archive/v1-final`과 `archive/v2-m1-prototype` 브랜치·태그에서 확인할 수 있습니다. v2 빌드와 실행은 현재 루트의 `package.json`과 `src/`를 기준으로 합니다.
