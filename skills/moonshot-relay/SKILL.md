@@ -19,13 +19,18 @@ The `relay` process owns Worktree isolation, Codex worker turns, Host verificati
      - `verification-contract.yaml`: `taskId`, `slices.<slice-id>.commands`, and `finalGate.commands` with real executable verification commands
 
 2. **Execute via `relay` CLI**
-   - Start a new run:
+   - Pass `--agent` matching your current host client by default (`codex` in Codex, `claude` in Claude Code, `agy` in Antigravity) unless the user explicitly asks for another agent.
+   - Start a new run (always pass the original repository path to `--repo`; never pass a `~/.moonshot-relay/worktrees/...` path—use `--base-ref <commit-sha>` to build on an unlanded run):
      ```sh
-     relay run --repo <repo-dir> --contract <contract-dir> [--model <id>] [--effort <level>] [--land] [--target-branch <branch>] --json
+     relay run --repo <repo-dir> --contract <contract-dir> [--agent <codex|claude|agy>] [--base-ref <ref>] [--model <id>] [--effort <level>] [--land] [--target-branch <branch>] --json
      ```
    - Check status:
      ```sh
      relay status [--run-id <id>] --json
+     ```
+   - Clean up a completed/stopped worktree when no longer needed:
+     ```sh
+     relay clean --run-id <id> --json
      ```
 
 3. **Handle pause/halt states faithfully**

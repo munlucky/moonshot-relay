@@ -2,14 +2,17 @@
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { CodexWorkerAdapter } from '../adapters/codex-adapter.js';
+import { AgyWorkerAdapter } from '../adapters/agy-adapter.js';
+import { ClaudeWorkerAdapter } from '../adapters/claude-adapter.js';
+import { CodexWorkerAdapter, type ReadOnlyStructuredRunner } from '../adapters/codex-adapter.js';
 import type { BudgetPolicy, RetryPolicy, SessionTransitionPolicy } from '../contracts/policy.js';
 import { loadTaskContractFromDir } from '../contracts/task-contract.js';
 import type { WorkerAdapter } from '../contracts/worker-contract.js';
 import type { FactCollector } from '../core/fact-collector.js';
 import { CodexJevJudge, type JevJudge } from '../core/jev-judge.js';
 import { LoopRunner } from '../core/loop-runner.js';
-import { RunStore } from '../storage/run-store.js';
+import { RunStore, type AgentKind } from '../storage/run-store.js';
+import { removeRunWorktree } from '../workspace/run-worktree.js';
 
 export interface RelayCliDeps {
   adapter?: WorkerAdapter;
@@ -35,13 +38,35 @@ const defaultStateDir = (env: NodeJS.ProcessEnv): string => {
   return path.join(os.homedir(), '.moonshot-relay');
 };
 
+const VALID_AGENTS = new Set<AgentKind>(['codex', 'claude', 'agy']);
+
+const parseAgentKind = (raw: string | null): AgentKind | null => {
+  if (!raw) return null;
+  const normalized = raw.trim().toLowerCase() as AgentKind;
+  return VALID_AGENTS.has(normalized) ? normalized : null;
+};
+
+const createAdapterPair = (agent: AgentKind): { adapter: WorkerAdapter; runner: ReadOnlyStructuredRunner } => {
+  if (agent === 'claude') {
+    const adapter = new ClaudeWorkerAdapter();
+    return { adapter, runner: adapter };
+  }
+  if (agent === 'agy') {
+    const adapter = new AgyWorkerAdapter();
+    return { adapter, runner: adapter };
+  }
+  const adapter = new CodexWorkerAdapter();
+  return { adapter, runner: adapter };
+};
+
 const usageText = (): string => [
   'relay <command> [options]',
   '',
   'Commands:',
-  '  run     --repo <dir> --contract <dir> [--state-dir <dir>] [--run-id <id>] [--model <id>] [--effort <level>] [--land] [--target-branch <branch>] [--json]',
+  '  run     --repo <dir> --contract <dir> [--state-dir <dir>] [--run-id <id>] [--agent <codex|claude|agy>] [--base-ref <ref>] [--model <id>] [--effort <level>] [--land] [--target-branch <branch>] [--json]',
   '  resume  --run-id <id> [--state-dir <dir>] [--answer <text>] [--confirm-settled] [--model <id>] [--effort <level>] [--land] [--json]',
   '  status  [--run-id <id>] [--state-dir <dir>] [--json]',
+  '  clean   --run-id <id> [--state-dir <dir>] [--json]',
 ].join('\n');
 
 export async function runRelayCli(
@@ -82,6 +107,7 @@ export async function runRelayCli(
           activeSliceId: snapshot.run.activeSliceId,
           inFlightAttemptId: snapshot.run.inFlightAttemptId,
           totalModelCalls: snapshot.run.totalModelCalls,
+          agent: snapshot.run.agent,
           model: snapshot.run.model,
           effort: snapshot.run.effort,
           startBaselineSha: snapshot.run.startBaselineSha,
@@ -108,6 +134,7 @@ export async function runRelayCli(
         status: run.status,
         executionPhase: run.executionPhase,
         activeSliceId: run.activeSliceId,
+        agent: run.agent,
         totalModelCalls: run.totalModelCalls,
         verifiedCheckpointSha: run.verifiedCheckpointSha,
         landed: run.landed,
@@ -117,20 +144,50 @@ export async function runRelayCli(
       return { exitCode: 0, payload: { runs } };
     }
 
-    const defaultCodexAdapter = deps.adapter ? null : new CodexWorkerAdapter();
-    const adapter = deps.adapter ?? defaultCodexAdapter!;
-    const jevJudge = deps.jevJudge
-      ?? new CodexJevJudge({ runner: defaultCodexAdapter ?? new CodexWorkerAdapter() });
+    if (command === 'clean') {
+      const runId = getArgValue(argv, '--run-id');
+      if (!runId) {
+        emitError('Missing required flag: --run-id <id>');
+        return { exitCode: 1 };
+      }
+      const snapshot = store.getRunSnapshot(runId);
+      if (!snapshot) {
+        emitError(`Run not found: ${runId}`);
+        return { exitCode: 1 };
+      }
+      if (snapshot.run.inFlightAttemptId !== null) {
+        emitError(`Cannot clean run with in-flight attempt: ${snapshot.run.inFlightAttemptId}`);
+        return { exitCode: 1 };
+      }
+      const res = removeRunWorktree({
+        repoRoot: snapshot.run.repoRoot,
+        worktreePath: snapshot.run.worktreePath,
+      });
+      const payload = {
+        runId: snapshot.run.runId,
+        worktreePath: snapshot.run.worktreePath,
+        removed: res.removed,
+      };
+      emitOutput(asJson ? JSON.stringify(payload) : JSON.stringify(payload, null, 2));
+      return { exitCode: 0, payload };
+    }
 
-    const runner = new LoopRunner({
-      store,
-      adapter,
-      jevJudge,
-      ...(deps.factCollector ? { factCollector: deps.factCollector } : {}),
-      ...(deps.budget ? { budget: deps.budget } : {}),
-      ...(deps.retryPolicy ? { retryPolicy: deps.retryPolicy } : {}),
-      ...(deps.sessionTransitionPolicy ? { sessionTransitionPolicy: deps.sessionTransitionPolicy } : {}),
-    });
+    const buildRunnerForAgent = (agent: AgentKind): LoopRunner => {
+      const pair = deps.adapter ? null : createAdapterPair(agent);
+      const adapter = deps.adapter ?? pair!.adapter;
+      const jevJudge = deps.jevJudge
+        ?? new CodexJevJudge({ runner: pair?.runner ?? createAdapterPair(agent).runner });
+
+      return new LoopRunner({
+        store,
+        adapter,
+        jevJudge,
+        ...(deps.factCollector ? { factCollector: deps.factCollector } : {}),
+        ...(deps.budget ? { budget: deps.budget } : {}),
+        ...(deps.retryPolicy ? { retryPolicy: deps.retryPolicy } : {}),
+        ...(deps.sessionTransitionPolicy ? { sessionTransitionPolicy: deps.sessionTransitionPolicy } : {}),
+      });
+    };
 
     if (command === 'run') {
       const repoRoot = getArgValue(argv, '--repo');
@@ -139,8 +196,16 @@ export async function runRelayCli(
         emitError('Missing required flags: --repo <dir> --contract <dir>');
         return { exitCode: 1 };
       }
+      const rawAgent = getArgValue(argv, '--agent');
+      const agent = rawAgent ? parseAgentKind(rawAgent) : 'codex';
+      if (!agent) {
+        emitError(`Invalid --agent value "${rawAgent}". Expected one of: codex, claude, agy`);
+        return { exitCode: 1 };
+      }
+      const runner = buildRunnerForAgent(agent);
       const contract = await loadTaskContractFromDir(path.resolve(contractDir));
       const runId = getArgValue(argv, '--run-id');
+      const baseRef = getArgValue(argv, '--base-ref');
       const model = getArgValue(argv, '--model');
       const effort = getArgValue(argv, '--effort');
       const targetBranch = getArgValue(argv, '--target-branch');
@@ -151,13 +216,16 @@ export async function runRelayCli(
         contractDir: path.resolve(contractDir),
         worktreesRoot,
         landToTargetBranch: landRequested,
+        agent,
         ...(runId ? { runId } : {}),
+        ...(baseRef ? { baseRef } : {}),
         ...(model ? { model } : {}),
         ...(effort ? { effort } : {}),
         ...(targetBranch ? { targetBranch } : {}),
       });
       const output = {
         runId: result.runId,
+        agent: result.snapshot.run.agent,
         status: result.status,
         haltReason: result.haltReason,
         finalCommitSha: result.finalCommitSha,
@@ -179,6 +247,12 @@ export async function runRelayCli(
         emitError('Missing required flag: --run-id <id>');
         return { exitCode: 1 };
       }
+      const existing = store.getRunSnapshot(runId);
+      if (!existing) {
+        emitError(`Run not found: ${runId}`);
+        return { exitCode: 1 };
+      }
+      const runner = buildRunnerForAgent(existing.run.agent);
       const answer = getArgValue(argv, '--answer');
       const confirmSettled = argv.includes('--confirm-settled');
       const model = getArgValue(argv, '--model');
@@ -194,6 +268,7 @@ export async function runRelayCli(
       });
       const output = {
         runId: result.runId,
+        agent: result.snapshot.run.agent,
         status: result.status,
         haltReason: result.haltReason,
         finalCommitSha: result.finalCommitSha,

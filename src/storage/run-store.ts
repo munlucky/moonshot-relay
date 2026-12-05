@@ -23,6 +23,7 @@ export type RunStatus =
 export type ExecutionPhase = 'slice_execution' | 'final_gate';
 export type SliceStatus = 'pending' | 'active' | 'completed';
 export type RestoreAction = 'none' | 'keep' | 'restore_checkpoint';
+export type AgentKind = 'codex' | 'claude' | 'agy';
 
 export interface RunRecord {
   runId: string;
@@ -42,6 +43,7 @@ export interface RunRecord {
   needsJevOnResume: boolean;
   lastJevReport: Record<string, unknown> | null;
   totalModelCalls: number;
+  agent: AgentKind;
   model: string | null;
   effort: string | null;
   activeSliceId: string | null;
@@ -128,6 +130,7 @@ export interface CreateRunInput {
   runBranch: string;
   startBaselineSha: string;
   initialPrompt: string;
+  agent?: AgentKind;
   model?: string | null;
   effort?: string | null;
 }
@@ -216,6 +219,7 @@ export class RunStore {
         needs_jev_on_resume INTEGER NOT NULL DEFAULT 0,
         last_jev_report_json TEXT,
         total_model_calls INTEGER NOT NULL DEFAULT 0,
+        agent TEXT NOT NULL DEFAULT 'codex',
         model TEXT,
         effort TEXT,
         active_slice_id TEXT,
@@ -286,6 +290,11 @@ export class RunStore {
         FOREIGN KEY (attempt_id) REFERENCES attempts(attempt_id) ON DELETE CASCADE
       );
     `);
+
+    const runCols = this.db.prepare('PRAGMA table_info(runs)').all() as SqlRow[];
+    if (!runCols.some((c) => String(c.name) === 'agent')) {
+      this.db.exec("ALTER TABLE runs ADD COLUMN agent TEXT NOT NULL DEFAULT 'codex';");
+    }
   }
 
   private runTransaction<T>(fn: () => T): T {
@@ -315,10 +324,10 @@ export class RunStore {
           worktree_path, run_branch, start_baseline_sha, verified_checkpoint_sha,
           final_commit_sha, landed, land_reason, execution_phase, in_flight_attempt_id,
           needs_jev_on_resume, last_jev_report_json, total_model_calls,
-          model, effort, active_slice_id, active_thread_id, status,
+          agent, model, effort, active_slice_id, active_thread_id, status,
           halt_reason, pending_prompt, conditional_notes_json,
           created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, 0, NULL, 'slice_execution', NULL, 0, NULL, 0, ?, ?, ?, NULL, 'running', NULL, ?, '[]', ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, 0, NULL, 'slice_execution', NULL, 0, NULL, 0, ?, ?, ?, ?, NULL, 'running', NULL, ?, '[]', ?, ?)
       `).run(
         input.runId,
         input.repoRoot,
@@ -328,6 +337,7 @@ export class RunStore {
         input.worktreePath,
         input.runBranch,
         input.startBaselineSha,
+        input.agent ?? 'codex',
         input.model ?? null,
         input.effort ?? null,
         firstSliceId,
@@ -718,6 +728,7 @@ export class RunStore {
       needsJevOnResume: Number(row.needs_jev_on_resume ?? 0) === 1,
       lastJevReport: parseJson<Record<string, unknown> | null>(row.last_jev_report_json, null),
       totalModelCalls: Number(row.total_model_calls ?? 0),
+      agent: (strOrNull(row.agent) ?? 'codex') as AgentKind,
       model: strOrNull(row.model),
       effort: strOrNull(row.effort),
       activeSliceId: strOrNull(row.active_slice_id),

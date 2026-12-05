@@ -11,7 +11,7 @@ import {
 } from '../contracts/policy.js';
 import type { SliceDefinition, TaskContract } from '../contracts/task-contract.js';
 import type { WorkerAdapter, WorkerExecutionError, WorkerSignal } from '../contracts/worker-contract.js';
-import type { RunSnapshot, RunStatus, RunStore } from '../storage/run-store.js';
+import type { AgentKind, RunSnapshot, RunStatus, RunStore } from '../storage/run-store.js';
 import {
   createRunWorktree,
   landCommitToTargetBranch,
@@ -43,6 +43,7 @@ export interface StartRunInput {
   baseRef?: string;
   targetBranch?: string | null;
   landToTargetBranch?: boolean;
+  agent?: AgentKind;
   model?: string;
   effort?: string;
   signal?: AbortSignal;
@@ -54,6 +55,7 @@ export interface ResumeRunInput {
   clarificationAnswer?: string | null;
   confirmSettled?: boolean;
   landToTargetBranch?: boolean;
+  agent?: AgentKind;
   model?: string;
   effort?: string;
   signal?: AbortSignal;
@@ -182,6 +184,7 @@ export class LoopRunner {
       runBranch: worktree.runBranch,
       startBaselineSha: worktree.startBaselineSha,
       initialPrompt,
+      agent: input.agent ?? 'codex',
       model: input.model ?? null,
       effort: input.effort ?? null,
     });

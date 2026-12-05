@@ -361,11 +361,23 @@ export async function createRunWorktree({
   baseRef = 'HEAD',
 }: CreateRunWorktreeOptions): Promise<RunWorktreeHandle> {
   const resolvedRepoRoot = path.resolve(repoRoot);
-  const startBaselineSha = runGit(resolvedRepoRoot, ['rev-parse', baseRef]).stdout;
-  const safeRun = sanitizeRefSegment(runId);
   const resolvedWorktreesRoot = worktreesRoot
     ? path.resolve(worktreesRoot)
     : path.join(resolvedRepoRoot, '.moon-relay', 'worktrees');
+
+  const repoCanonical = canonicalDir(resolvedRepoRoot);
+  const worktreesCanonical = canonicalDir(resolvedWorktreesRoot);
+  const currentBranch = resolveCurrentBranchName(resolvedRepoRoot);
+  const isInsideWorktreesRoot = repoCanonical === worktreesCanonical
+    || repoCanonical.startsWith(`${worktreesCanonical}${path.sep}`);
+  if (isInsideWorktreesRoot || (currentBranch !== null && currentBranch.startsWith('relay/run/'))) {
+    throw new Error(
+      `nested_relay_worktree_forbidden: "${resolvedRepoRoot}" is already a relay worktree. Pass the original --repo path and use --base-ref <commit-sha> to build on an unlanded run.`,
+    );
+  }
+
+  const startBaselineSha = runGit(resolvedRepoRoot, ['rev-parse', baseRef]).stdout;
+  const safeRun = sanitizeRefSegment(runId);
   await mkdir(resolvedWorktreesRoot, { recursive: true });
 
   const worktreePath = path.join(resolvedWorktreesRoot, safeRun);
@@ -403,4 +415,18 @@ export function openRunWorktree(options: OpenRunWorktreeOptions): RunWorktreeHan
 export function resolveCurrentBranchName(repoRoot: string): string | null {
   const res = runGit(path.resolve(repoRoot), ['symbolic-ref', '--short', 'HEAD'], true);
   return res.status === 0 && res.stdout ? res.stdout : null;
+}
+
+export function removeRunWorktree(input: {
+  repoRoot: string;
+  worktreePath: string;
+}): { removed: boolean } {
+  const resolvedRepoRoot = path.resolve(input.repoRoot);
+  const resolvedWorktreePath = path.resolve(input.worktreePath);
+  const existed = existsSync(resolvedWorktreePath);
+  if (existed) {
+    runGit(resolvedRepoRoot, ['worktree', 'remove', '--force', resolvedWorktreePath], true);
+  }
+  runGit(resolvedRepoRoot, ['worktree', 'prune'], true);
+  return { removed: existed && !existsSync(resolvedWorktreePath) };
 }
