@@ -392,3 +392,145 @@ test('FinalGate unsettled resume (--confirm-settled): Jev continue_session and n
     assert.equal(await readFile(path.join(repo, 'value.txt'), 'utf8'), 'done-2');
   }
 });
+
+test('FinalGate unsettled resume (--confirm-settled) -> Jev ask_user -> resume --answer executes worker with question/answer and active slice before re-verifying', async (t) => {
+  const repo = await createRepo('relay-fg-ask-repo-');
+  const stateDir = await mkdtemp(path.join(os.tmpdir(), 'relay-fg-ask-state-'));
+  const store = new RunStore(path.join(stateDir, 'relay.sqlite'));
+  t.after(async () => {
+    store.close();
+    await safeRm(stateDir);
+    await safeRm(repo);
+  });
+
+  const contract = normalizeTaskContract({
+    taskId: 'fg-ask-user-resume',
+    objective: 'Verify clarification answer during final_gate executes worker before re-verifying',
+    slices: [{ sliceId: 's1', objective: 'Update value.txt', verificationCommands: [PASS_CMD] }],
+    finalGateCommands: [PASS_CMD],
+  });
+
+  const events: string[] = [];
+  const workerRequests: WorkerTurnRequest[] = [];
+  let finalGateAttempts = 0;
+  let jevCalls = 0;
+
+  const jevQuestion = 'Should final_gate recovery append the audit trailer line to value.txt?';
+  const userAnswer = '네, 요청한 내용을 추가하세요';
+
+  const realCollector = new ShellFactCollector();
+  const runner = new LoopRunner({
+    store,
+    adapter: {
+      async runTurn(req) {
+        workerRequests.push(req);
+        events.push(`worker:${workerRequests.length}`);
+        if (workerRequests.length === 1) {
+          await writeFile(path.join(req.cwd, 'value.txt'), 'initial-done');
+        } else {
+          const prev = await readFile(path.join(req.cwd, 'value.txt'), 'utf8');
+          await writeFile(path.join(req.cwd, 'value.txt'), `${prev}\naudit-trailer-added`);
+        }
+        return readyOutcome(req, workerRequests.length);
+      },
+    },
+    factCollector: {
+      async runChecks(input) {
+        events.push(`verify:${input.phase}`);
+        if (input.phase === 'final_gate') {
+          finalGateAttempts += 1;
+          if (finalGateAttempts === 1) {
+            return {
+              phase: 'final_gate',
+              allPassed: false,
+              allSettled: false,
+              checks: [{
+                command: input.specs[0]?.command ?? PASS_CMD,
+                exitCode: null,
+                timedOut: true,
+                processSettled: false,
+                durationMs: 50,
+                stdoutExcerpt: '',
+                stderrExcerpt: 'hung final gate',
+                passed: false,
+              }],
+            };
+          }
+        }
+        return realCollector.runChecks(input);
+      },
+    },
+    jevJudge: {
+      async judge() {
+        jevCalls += 1;
+        events.push(`jev:ask_user:${jevCalls}`);
+        return {
+          action: 'ask_user',
+          question: jevQuestion,
+        };
+      },
+    },
+  });
+
+  // 1. Initial run hits processSettled=false during final_gate -> halted_unsettled
+  const halted = await runner.startRun({
+    runId: 'run-fg-ask',
+    repoRoot: repo,
+    contract,
+    worktreesRoot: path.join(stateDir, 'wt'),
+  });
+  assert.equal(halted.status, 'halted_unsettled');
+  assert.equal(halted.snapshot.run.executionPhase, 'final_gate');
+  assert.deepEqual(events, ['worker:1', 'verify:slice', 'verify:final_gate']);
+
+  // 2. resume --confirm-settled -> Jev returns ask_user -> paused_clarification (no worker call)
+  const paused = await runner.resumeRun({
+    runId: 'run-fg-ask',
+    confirmSettled: true,
+  });
+  assert.equal(paused.status, 'paused_clarification');
+  assert.equal(paused.workerTurnsExecuted, 0);
+  assert.equal(workerRequests.length, 1);
+  assert.equal(jevCalls, 1);
+
+  // 3. Resume without answer must stay paused_clarification with 0 extra worker/Jev calls
+  const stillPaused = await runner.resumeRun({
+    runId: 'run-fg-ask',
+  });
+  assert.equal(stillPaused.status, 'paused_clarification');
+  assert.equal(stillPaused.workerTurnsExecuted, 0);
+  assert.equal(workerRequests.length, 1);
+  assert.equal(jevCalls, 1);
+
+  // 4. Resume with short user answer -> must execute worker with question+answer and reactivated slice, then slice verify -> final_gate -> completed
+  events.push('user:answer');
+  const completed = await runner.resumeRun({
+    runId: 'run-fg-ask',
+    clarificationAnswer: userAnswer,
+    landToTargetBranch: true,
+  });
+  assert.equal(completed.status, 'completed');
+  assert.equal(completed.landed, true);
+  assert.equal(completed.workerTurnsExecuted, 1, 'Worker must execute after clarification answer during final_gate');
+  assert.equal(jevCalls, 1, 'No extra Jev call should be added just to forward user answer');
+  assert.deepEqual(events, [
+    'worker:1',
+    'verify:slice',
+    'verify:final_gate',
+    'jev:ask_user:1',
+    'user:answer',
+    'worker:2',
+    'verify:slice',
+    'verify:final_gate',
+  ]);
+
+  const worker2Prompt = workerRequests[1]?.prompt ?? '';
+  assert.ok(worker2Prompt.includes(jevQuestion), 'Worker prompt must include Jev question');
+  assert.ok(worker2Prompt.includes(userAnswer), 'Worker prompt must include user answer');
+  assert.ok(worker2Prompt.includes('- Slice: s1 —'), 'Worker prompt must show reactivated slice s1 as active target');
+  assert.ok(worker2Prompt.includes('- Completed Slices: (none)'), 'Reactivated slice s1 must not be listed as completed');
+  assert.equal(
+    (await readFile(path.join(repo, 'value.txt'), 'utf8')).replace(/\r\n/g, '\n'),
+    'initial-done\naudit-trailer-added',
+  );
+});

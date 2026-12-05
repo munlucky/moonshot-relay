@@ -372,20 +372,24 @@ export class LoopRunner {
         return this.buildResult(run.runId, 0, null);
       }
       const askedQuestion = run.pendingPrompt?.trim() || null;
+      const { snapshot: postPhaseSnapshot, targetSlice } = this.ensureWorkerExecutionPhase(
+        initialSnapshot,
+        activeSlice,
+      );
       const clarificationDirective = askedQuestion
         ? [
             'Clarification resolved:',
             `Question asked to user: ${askedQuestion}`,
             `User answer: ${answer}`,
             '',
-            `Continue implementing slice "${activeSlice?.sliceId ?? 'current'}".`,
+            `Continue implementing slice "${targetSlice?.sliceId ?? 'current'}".`,
           ].join('\n')
-        : `User clarification received:\n${answer}\n\nContinue implementing slice "${activeSlice?.sliceId ?? 'current'}".`;
+        : `User clarification received:\n${answer}\n\nContinue implementing slice "${targetSlice?.sliceId ?? 'current'}".`;
       const nextPrompt = renderRunContext({
         target: 'worker',
         contract: run.contract,
-        activeSlice,
-        completedSliceIds: completedSliceIdsOf(initialSnapshot),
+        activeSlice: targetSlice,
+        completedSliceIds: completedSliceIdsOf(postPhaseSnapshot),
         startBaselineSha: run.startBaselineSha,
         verifiedCheckpointSha: run.verifiedCheckpointSha,
         conditionalNotes: run.conditionalNotes,
@@ -1110,11 +1114,10 @@ export class LoopRunner {
       ? [...run.conditionalNotes, decision.note]
       : [...run.conditionalNotes];
 
-    const targetSlice = input.request.slice ?? run.contract.slices[run.contract.slices.length - 1] ?? null;
-    if ((run.executionPhase === 'final_gate' || run.activeSliceId === null) && targetSlice) {
-      this.store.reactivateSliceForFinalGateRecovery(input.runId, targetSlice.sliceId);
-    }
-    const postPhaseSnapshot = this.store.getRunSnapshot(input.runId) ?? snapshot;
+    const { snapshot: postPhaseSnapshot, targetSlice } = this.ensureWorkerExecutionPhase(
+      snapshot,
+      input.request.slice,
+    );
 
     if (decision.action === 'continue_session') {
       if (input.request.attemptId) {
@@ -1194,6 +1197,22 @@ export class LoopRunner {
     });
 
     return { continueLoop: true, decision };
+  }
+
+  private ensureWorkerExecutionPhase(
+    snapshot: RunSnapshot,
+    preferredSlice: SliceDefinition | null,
+  ): { snapshot: RunSnapshot; targetSlice: SliceDefinition | null } {
+    const run = snapshot.run;
+    const targetSlice = preferredSlice ?? run.contract.slices[run.contract.slices.length - 1] ?? null;
+    if ((run.executionPhase === 'final_gate' || run.activeSliceId === null) && targetSlice) {
+      this.store.reactivateSliceForFinalGateRecovery(run.runId, targetSlice.sliceId);
+      return {
+        snapshot: this.store.getRunSnapshot(run.runId) ?? snapshot,
+        targetSlice,
+      };
+    }
+    return { snapshot, targetSlice };
   }
 
   private buildResult(
