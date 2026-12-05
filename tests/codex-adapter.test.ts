@@ -54,6 +54,7 @@ test('CodexWorkerAdapter, CodexJevJudge & ShellFactCollector: pre-abort, turn.er
       fs.appendFileSync(log, JSON.stringify({ method: m.method, params: m.params }) + '\\n');
       if (m.method === 'initialize') { send({ id: m.id, result: {} }); return; }
       if (m.method === 'thread/start') { send({ id: m.id, result: { thread: { id: 't-1' } } }); return; }
+      if (m.method === 'thread/archive') { send({ id: m.id, result: {} }); return; }
       if (m.method === 'turn/start') {
         send({ id: m.id, result: { turn: { id: 'u-1' } } });
         if (mode === 'failed') {
@@ -170,4 +171,15 @@ test('CodexWorkerAdapter, CodexJevJudge & ShellFactCollector: pre-abort, turn.er
   assert.equal(threadStart?.params.sandbox, 'read-only');
   assert.equal(threadStart?.params.ephemeral, true);
   assert.equal(threadStart?.params.model, 'user-jev-model');
+
+  // archiveThread sends initialize -> initialized -> thread/archive and closes cleanly
+  const archiveLog = path.join(dir, 'archive.log');
+  const archiveAdapter = new CodexWorkerAdapter({
+    executable: process.execPath,
+    args: [serverPath, archiveLog, 'ok'],
+  });
+  await archiveAdapter.archiveThread('t-archive-42', dir);
+  const archiveRpcs = (await readFile(archiveLog, 'utf8')).trim().split('\n').map((l) => JSON.parse(l) as { method: string; params: Record<string, unknown> });
+  assert.deepEqual(archiveRpcs.map((r) => r.method), ['initialize', 'initialized', 'thread/archive']);
+  assert.equal(archiveRpcs[2]?.params.threadId, 't-archive-42');
 });

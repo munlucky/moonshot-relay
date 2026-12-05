@@ -251,6 +251,147 @@ export class CodexWorkerAdapter implements WorkerAdapter, ReadOnlyStructuredRunn
     };
   }
 
+  async archiveThread(threadId: string, cwd: string): Promise<void> {
+    const normalizedThreadId = asNonEmptyString(threadId);
+    if (!normalizedThreadId) return;
+
+    const env: NodeJS.ProcessEnv = { ...process.env, ...(this.options.env ?? {}) };
+    const workspace = await realpath(cwd).catch(() => path.resolve(cwd));
+    const executable = await resolveCodexExecutable(this.options.executable, workspace, env);
+    if (!executable) return;
+
+    const args = this.options.args ?? ['app-server'];
+    const requestTimeoutMs = this.options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
+    const shutdownGraceMs = this.options.shutdownGraceMs ?? DEFAULT_SHUTDOWN_GRACE_MS;
+    const clientName = this.options.clientName ?? 'moonshot-relay';
+
+    const spawner: SpawnAppServerFn = this.options.spawnProcess
+      ?? ((cmd, cmdArgs, opts) => spawn(cmd, [...cmdArgs], {
+        cwd: opts.cwd,
+        env: opts.env,
+        stdio: ['pipe', 'pipe', 'pipe'],
+        windowsHide: opts.windowsHide,
+      }));
+
+    const child = spawner(executable, args, {
+      cwd: workspace,
+      env,
+      windowsHide: true,
+    });
+
+    let childClosed = false;
+    let resolveClosed!: () => void;
+    const closedPromise = new Promise<void>((resolve) => {
+      resolveClosed = resolve;
+    });
+
+    let nextId = 1;
+    const pending = new Map<number, {
+      resolve: (value: RecordValue) => void;
+      reject: (error: Error) => void;
+      timer: ReturnType<typeof setTimeout>;
+    }>();
+
+    const failPending = (error: Error): void => {
+      for (const [id, waiter] of pending.entries()) {
+        clearTimeout(waiter.timer);
+        waiter.reject(error);
+        pending.delete(id);
+      }
+    };
+
+    const rpc = (method: string, params: RecordValue): Promise<RecordValue> => new Promise((resolve, reject) => {
+      if (childClosed || child.stdin.destroyed) {
+        reject(new Error(`codex_stdin_closed:${method}`));
+        return;
+      }
+      const id = nextId;
+      nextId += 1;
+      const timer = setTimeout(() => {
+        pending.delete(id);
+        reject(new Error(`codex_rpc_timeout:${method}`));
+      }, requestTimeoutMs);
+      pending.set(id, { resolve, reject, timer });
+      try {
+        child.stdin.write(JSON.stringify({ id, method, params }) + '\n');
+      } catch (error) {
+        clearTimeout(timer);
+        pending.delete(id);
+        reject(error instanceof Error ? error : new Error(String(error)));
+      }
+    });
+
+    let stdoutBuffer = '';
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data', (chunk: string) => {
+      stdoutBuffer += chunk;
+      while (true) {
+        const newlineIndex = stdoutBuffer.indexOf('\n');
+        if (newlineIndex < 0) break;
+        const line = stdoutBuffer.slice(0, newlineIndex).trim();
+        stdoutBuffer = stdoutBuffer.slice(newlineIndex + 1);
+        if (!line || Buffer.byteLength(line, 'utf8') > MAX_LINE_BYTES) continue;
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(line);
+        } catch {
+          continue;
+        }
+        const msg = asRecord(parsed);
+        if (!msg || typeof msg.id !== 'number') continue;
+        const waiter = pending.get(msg.id);
+        if (!waiter) continue;
+        pending.delete(msg.id);
+        clearTimeout(waiter.timer);
+        if (msg.error !== undefined) {
+          const errObj = asRecord(msg.error);
+          waiter.reject(new Error(asNonEmptyString(errObj?.message) ?? 'codex_rpc_error'));
+        } else {
+          waiter.resolve(asRecord(msg.result) ?? {});
+        }
+      }
+    });
+
+    child.stderr.on('data', () => {
+      // Drain stderr to avoid backpressure
+    });
+    child.on('error', (error) => {
+      childClosed = true;
+      failPending(error);
+      resolveClosed();
+    });
+    child.on('close', () => {
+      childClosed = true;
+      failPending(new Error('codex_app_server_closed'));
+      resolveClosed();
+    });
+
+    try {
+      await rpc('initialize', {
+        clientInfo: { name: clientName, title: 'Moonshot Relay v2 Host', version: '2.0.0' },
+      });
+      child.stdin.write(JSON.stringify({ method: 'initialized', params: {} }) + '\n');
+      await rpc('thread/archive', { threadId: normalizedThreadId });
+    } catch {
+      // Best-effort cleanup; archiving must never fail a run transition or completion.
+    } finally {
+      try {
+        if (!child.stdin.destroyed) child.stdin.end();
+      } catch {
+        // Ignore
+      }
+      const graceful = await waitWithTimeout(closedPromise, shutdownGraceMs);
+      if (graceful === null && !childClosed) {
+        try {
+          child.kill();
+        } catch {
+          // Ignore
+        }
+        await waitWithTimeout(closedPromise, Math.max(200, Math.ceil(shutdownGraceMs / 2)));
+      }
+    }
+  }
+
   async runStructuredReadOnlyTurn(
     request: StructuredReadOnlyTurnRequest,
   ): Promise<StructuredReadOnlyTurnOutcome> {

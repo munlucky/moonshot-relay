@@ -57,10 +57,15 @@ const renderChecks = (checks: readonly VerificationCheckSummary[]): string[] => 
 export function renderRunContext(ctx: RunContext): string {
   const lines: string[] = [];
 
+  const objectiveHeadline = ctx.contract.objective.replace(/\s+/g, ' ').trim().slice(0, 80);
+  const workerHeader = ctx.activeSlice
+    ? `# [Relay] ${ctx.contract.taskId}/${ctx.activeSlice.sliceId} — ${objectiveHeadline}`
+    : `# [Relay] ${ctx.contract.taskId} — ${objectiveHeadline}`;
+
   lines.push(
     ctx.target === 'jev'
       ? '# Moonshot Relay v2 — Jev Judgment Context (Read-Only)'
-      : '# Moonshot Relay v2 — Worker Execution Context',
+      : workerHeader,
   );
   lines.push('');
 

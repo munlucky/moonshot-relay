@@ -936,14 +936,20 @@ export class LoopRunner {
       targetBranch: input.targetBranch,
     });
 
+    const preCompleteSnapshot = this.store.getRunSnapshot(input.runId);
+    const activeThreadToArchive = preCompleteSnapshot?.run.activeThreadId ?? null;
+
     this.store.updateRunState({
       runId: input.runId,
       status: 'completed',
       haltReason: null,
+      activeThreadId: null,
       finalCommitSha: squash.finalCommitSha,
       landed: squash.landed,
       landReason: squash.reason ?? null,
     });
+
+    await this.archiveThreadBestEffort(activeThreadToArchive, input.worktree.worktreePath);
 
     return { kind: 'completed' };
   }
@@ -1196,7 +1202,18 @@ export class LoopRunner {
       pendingPrompt: nextPrompt,
     });
 
+    await this.archiveThreadBestEffort(run.activeThreadId, input.worktree.worktreePath);
+
     return { continueLoop: true, decision };
+  }
+
+  private async archiveThreadBestEffort(threadId: string | null, cwd: string): Promise<void> {
+    if (!threadId || !this.adapter.archiveThread) return;
+    try {
+      await this.adapter.archiveThread(threadId, cwd);
+    } catch {
+      // Best-effort cleanup; archiving must never block run progress or completion.
+    }
   }
 
   private ensureWorkerExecutionPhase(

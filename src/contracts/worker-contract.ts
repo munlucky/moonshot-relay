@@ -52,6 +52,7 @@ export interface WorkerTurnRequest {
 
 export interface WorkerAdapter {
   runTurn(request: WorkerTurnRequest): Promise<WorkerTurnOutcome>;
+  archiveThread?(threadId: string, cwd: string): Promise<void>;
   close?(): Promise<boolean>;
 }
 

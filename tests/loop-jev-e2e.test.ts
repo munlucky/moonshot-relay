@@ -107,6 +107,7 @@ test('E2E 1: Jev owns slice transition using contextTokens & independentBoundary
   ].join('\n'));
 
   const seenWorkerReqs: WorkerTurnRequest[] = [];
+  const archivedThreads: string[] = [];
   const adapter: WorkerAdapter = {
     async runTurn(req) {
       seenWorkerReqs.push(req);
@@ -116,6 +117,9 @@ test('E2E 1: Jev owns slice transition using contextTokens & independentBoundary
       }
       await writeFile(path.join(req.cwd, 'src', 'mul.mjs'), 'export const mul = (a, b) => a * b;\n');
       return makeOutcome(req, 2);
+    },
+    async archiveThread(threadId) {
+      archivedThreads.push(threadId);
     },
   };
 
@@ -150,6 +154,15 @@ test('E2E 1: Jev owns slice transition using contextTokens & independentBoundary
   assert.equal(seenJevInputs.length, 1);
   assert.equal(seenWorkerReqs.length, 2);
   assert.equal(seenWorkerReqs[1]?.resumeThreadId, null, 'Jev selected new_session');
+  assert.ok(
+    (seenWorkerReqs[0]?.prompt ?? '').startsWith('# [Relay] math-v2/slice-add — Implement add and mul helpers'),
+    'Worker prompt first line should show task/slice/objective for readable sidebar titles',
+  );
+  assert.ok(
+    (seenWorkerReqs[1]?.prompt ?? '').startsWith('# [Relay] math-v2/slice-mul — Implement add and mul helpers'),
+    'Second slice prompt first line should show active slice',
+  );
+  assert.deepEqual(archivedThreads, ['thread-1', 'thread-2'], 'Replaced and completed worker threads must be archived');
   // 2 worker turns + 1 Jev slice transition = 3 shared model calls
   assert.equal(result.snapshot.run.totalModelCalls, 3);
   assert.equal(existsSync(path.join(repoRoot, 'src', 'add.mjs')), true);
