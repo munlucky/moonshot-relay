@@ -16,6 +16,7 @@
     "AGENTS.md",
     "README.md",
     "docs/",
+    "skills/",
     "dist/src/"
   ],
   "engines": {

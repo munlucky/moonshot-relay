@@ -73,7 +73,7 @@ npm run relay -- status --run-id first-run
 npm run relay -- resume --run-id first-run
 ```
 
-사용자 답변, 종료 확인, 브랜치 반영과 모델 선택은 [사용 가이드](docs/USAGE.md#중단과-재개)를 참고하세요. 전체 CLI 옵션은 다음 명령으로 확인합니다.
+사용자 답변, 종료 확인, 브랜치 반영과 모델 선택은 [사용 가이드](docs/USAGE.md#중단과-재개)를 참고하세요. 채팅 에이전트에서 `/moonshot-relay` 또는 `/mr`로 호출하는 방법은 [채팅 스킬로 실행](docs/USAGE.md#채팅-스킬로-실행-moonshot-relay-mr)에 정리돼 있습니다. 전체 CLI 옵션은 다음 명령으로 확인합니다.
 
 ```sh
 npm run relay -- --help

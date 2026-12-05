@@ -147,6 +147,14 @@ npm run relay -- resume --run-id greeting-001 --state-dir C:/dev/relay-v2-state 
 
 최종 검증 단계에서 Jev의 워커 지시나 사용자 답변이 생기면 워커 실행으로 돌아갑니다. 워커 행동이 없는 최종 검증 직접 재개는 불필요한 모델 호출 없이 진행합니다.
 
+## 채팅 스킬로 실행 (`/moonshot-relay`, `/mr`)
+
+터미널에 명령을 직접 입력하지 않고 채팅 에이전트(Antigravity, Codex, Claude)에서 실행하려면 저장소의 `skills/moonshot-relay`를 각 에이전트의 스킬 디렉터리(`~/.gemini/config/skills/`, `~/.codex/skills/`, `~/.claude/skills/`)에 배치합니다.
+
+- `/moonshot-relay <작업 지시>` 또는 `description`에 포함된 `/mr` 키워드로 호출합니다.
+- 스킬은 계약 3개 파일(`SOT.md`, `ExecPlan.md`, `verification-contract.yaml`)을 준비해 `relay run` / `relay status` / `relay resume`만 호출하는 얇은 진입점입니다.
+- 실제 Worktree 격리, 워커 실행, Host 검증, Jev 판단과 중단·재개 상태 관리는 모두 `relay` CLI가 전담합니다.
+
 ## 문서와 소스
 
 - [SOT](SOT.md): 최상위 설계 원칙과 책임 경계
