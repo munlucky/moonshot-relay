@@ -260,7 +260,9 @@ export class AgyWorkerAdapter implements WorkerAdapter, ReadOnlyStructuredRunner
       const cachedInputTokens = toNum(rawUsage.cache_read_tokens);
       const outputTokens = toNum(rawUsage.output_tokens);
       const totalTokens = toNum(rawUsage.total_tokens);
-      const contextTokens = totalTokens ?? (inputTokens !== null ? inputTokens + (cachedInputTokens ?? 0) : null);
+      const contextTokens = inputTokens !== null
+        ? inputTokens + (cachedInputTokens ?? 0)
+        : totalTokens;
       return { inputTokens, cachedInputTokens, outputTokens, contextTokens };
     };
 
@@ -274,7 +276,7 @@ export class AgyWorkerAdapter implements WorkerAdapter, ReadOnlyStructuredRunner
         const stepCid = asNonEmptyString(step?.conversation_id);
         if (stepCid) conversationId = stepCid;
         const stepUsage = parseUsage(asRecord(step?.usage));
-        if (stepUsage?.contextTokens !== null && stepUsage?.contextTokens !== undefined) {
+        if (stepUsage?.contextTokens !== null && stepUsage?.contextTokens !== undefined && stepUsage.contextTokens > 0) {
           lastStepContextTokens = stepUsage.contextTokens;
         }
         return;
@@ -304,13 +306,18 @@ export class AgyWorkerAdapter implements WorkerAdapter, ReadOnlyStructuredRunner
         }
 
         const rawStatus = asNonEmptyString(res?.status)?.toUpperCase();
-        if (rawStatus === 'SUCCESS') {
+        const resError = asNonEmptyString(res?.error);
+        if (rawStatus === 'SUCCESS' && resError === null) {
           resultStatus = 'completed';
         } else {
           resultStatus = 'failed';
+          const reason = asNonEmptyString(res?.finished_reason);
+          const normalizedReason = reason && !['success', 'completed', 'ok'].includes(reason.toLowerCase())
+            ? reason
+            : 'agy_turn_failed';
           executionError = executionError ?? {
-            code: asNonEmptyString(res?.finished_reason) ?? 'agy_turn_failed',
-            message: asNonEmptyString(res?.error) ?? asNonEmptyString(res?.response) ?? 'Agy turn failed',
+            code: normalizedReason,
+            message: resError ?? asNonEmptyString(res?.response) ?? 'Agy turn failed',
           };
         }
       }

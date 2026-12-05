@@ -107,7 +107,19 @@ test('ClaudeWorkerAdapter: stream-json worker turn, resume, read-only Jev, and i
         });
         return;
       }
-      if (mode === 'hang') {
+      if (mode === 'error_completed_reason') {
+      send({
+        event: 'result',
+        result: {
+          conversation_id: 'agy-err-1',
+          status: 'ERROR',
+          finished_reason: 'completed',
+          error: 'Quota limit reached',
+        },
+      });
+      return;
+    }
+    if (mode === 'hang') {
         setTimeout(() => {}, 10000);
       }
     });
@@ -222,6 +234,15 @@ test('AgyWorkerAdapter: stream-json worker turn, conversation resume, read-only 
         },
       });
       send({
+        event: 'step_update',
+        step_update: {
+          conversation_id: 'agy-conv-1',
+          step_index: 2,
+          state: 'DONE',
+          usage: { input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, total_tokens: 0 },
+        },
+      });
+      send({
         event: 'result',
         result: {
           conversation_id: 'agy-conv-1',
@@ -242,6 +263,18 @@ test('AgyWorkerAdapter: stream-json worker turn, conversation resume, read-only 
           structured_output: {
             decision: { action: 'continue_session', directive: 'Keep working', note: null },
           },
+        },
+      });
+      return;
+    }
+    if (mode === 'error_completed_reason') {
+      send({
+        event: 'result',
+        result: {
+          conversation_id: 'agy-err-1',
+          status: 'ERROR',
+          finished_reason: 'completed',
+          error: 'Quota limit reached',
         },
       });
       return;
@@ -268,7 +301,7 @@ test('AgyWorkerAdapter: stream-json worker turn, conversation resume, read-only 
   assert.equal(out.threadId, 'agy-conv-1');
   assert.equal(out.signalStatus, 'valid');
   assert.equal(out.signal?.status, 'ready');
-  assert.equal(out.usage?.contextTokens, 2080);
+  assert.equal(out.usage?.contextTokens, 2500);
   const wRecorded = JSON.parse(await readFile(workerLog, 'utf8')) as { cliArgs: string[] };
   assert.ok(wRecorded.cliArgs.includes('--mode'));
   assert.ok(wRecorded.cliArgs.includes('auto'));
@@ -304,6 +337,16 @@ test('AgyWorkerAdapter: stream-json worker turn, conversation resume, read-only 
   assert.equal(decision.action, 'continue_session');
   const jRecorded = JSON.parse(await readFile(jevLog, 'utf8')) as { cliArgs: string[] };
   assert.ok(jRecorded.cliArgs.includes('plan'));
+
+  const errLog = path.join(dir, 'agy-err.json');
+  const errAdapter = new AgyWorkerAdapter({
+    executable: process.execPath,
+    args: [mockPath, errLog, 'error_completed_reason'],
+  });
+  const errOut = await errAdapter.runTurn({ runId: 'a-err', cwd: dir, prompt: 'err' });
+  assert.equal(errOut.status, 'failed');
+  assert.equal(errOut.executionError?.code, 'agy_turn_failed');
+  assert.match(errOut.executionError?.message ?? '', /Quota limit reached/);
 
   const hangLog = path.join(dir, 'agy-hang.json');
   const hangAdapter = new AgyWorkerAdapter({

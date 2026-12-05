@@ -573,11 +573,14 @@ export class CodexWorkerAdapter implements WorkerAdapter, ReadOnlyStructuredRunn
         const toNum = (val: unknown): number | null => (
           typeof val === 'number' && Number.isSafeInteger(val) && val >= 0 ? val : null
         );
+        const lastTotal = toNum(last?.totalTokens);
         usage = {
           inputTokens: toNum(total?.inputTokens),
           cachedInputTokens: toNum(total?.cachedInputTokens),
           outputTokens: toNum(total?.outputTokens),
-          contextTokens: toNum(last?.totalTokens) ?? usage?.contextTokens ?? null,
+          contextTokens: (lastTotal !== null && lastTotal > 0)
+            ? lastTotal
+            : (usage?.contextTokens ?? lastTotal),
         };
         return;
       }
