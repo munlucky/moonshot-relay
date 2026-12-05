@@ -276,7 +276,16 @@ export class ClaudeWorkerAdapter implements WorkerAdapter, ReadOnlyStructuredRun
       if (eventType === 'assistant') {
         const msg = asRecord(event.message);
         const u = parseUsage(asRecord(msg?.usage));
-        if (u) usage = u;
+        if (u) {
+          usage = {
+            inputTokens: u.inputTokens ?? usage?.inputTokens ?? null,
+            cachedInputTokens: u.cachedInputTokens ?? usage?.cachedInputTokens ?? null,
+            outputTokens: u.outputTokens ?? usage?.outputTokens ?? null,
+            contextTokens: (u.contextTokens !== null && u.contextTokens > 0)
+              ? u.contextTokens
+              : (usage?.contextTokens ?? u.contextTokens),
+          };
+        }
         return;
       }
 
@@ -306,7 +315,7 @@ export class ClaudeWorkerAdapter implements WorkerAdapter, ReadOnlyStructuredRun
           const errorsArr = Array.isArray(event.errors) ? event.errors : [];
           const firstErr = errorsArr.find((e): e is string => typeof e === 'string' && e.trim().length > 0);
           executionError = executionError ?? {
-            code: subtype ?? 'claude_turn_failed',
+            code: (subtype !== null && subtype !== 'success') ? subtype : 'claude_turn_failed',
             message: firstErr ?? asNonEmptyString(event.result) ?? 'Claude turn completed with error',
           };
         } else {

@@ -86,6 +86,27 @@ test('ClaudeWorkerAdapter: stream-json worker turn, resume, read-only Jev, and i
         });
         return;
       }
+      if (mode === 'quota_error') {
+        send({
+          type: 'assistant',
+          session_id: 'claude-sess-1',
+          message: { usage: { input_tokens: 900, cache_read_input_tokens: 100, output_tokens: 40 } },
+        });
+        send({
+          type: 'assistant',
+          session_id: 'claude-sess-1',
+          message: { usage: { input_tokens: 0, cache_read_input_tokens: 0, output_tokens: 0 } },
+        });
+        send({
+          type: 'result',
+          subtype: 'success',
+          is_error: true,
+          session_id: 'claude-sess-1',
+          result: "You've hit your 5-hour limit",
+          usage: { input_tokens: 16, cache_read_input_tokens: 453044, output_tokens: 3318 },
+        });
+        return;
+      }
       if (mode === 'hang') {
         setTimeout(() => {}, 10000);
       }
@@ -152,7 +173,19 @@ test('ClaudeWorkerAdapter: stream-json worker turn, resume, read-only Jev, and i
   assert.ok(jRecorded.cliArgs.includes('--disallowedTools'));
   assert.ok(jRecorded.cliArgs.includes('--no-session-persistence'));
 
-  // 3. Idle check interrupts hung Claude process cleanly
+  // 3. Quota error with subtype='success' & is_error=true maps to claude_turn_failed and preserves non-zero contextTokens
+  const quotaLog = path.join(dir, 'quota.json');
+  const quotaAdapter = new ClaudeWorkerAdapter({
+    executable: process.execPath,
+    args: [mockPath, quotaLog, 'quota_error'],
+  });
+  const quotaOut = await quotaAdapter.runTurn({ runId: 'c-quota', cwd: dir, prompt: 'quota' });
+  assert.equal(quotaOut.status, 'failed');
+  assert.equal(quotaOut.executionError?.code, 'claude_turn_failed');
+  assert.match(quotaOut.executionError?.message ?? '', /5-hour limit/);
+  assert.equal(quotaOut.usage?.contextTokens, 1000);
+
+  // 4. Idle check interrupts hung Claude process cleanly
   const hangLog = path.join(dir, 'hang.json');
   const hangAdapter = new ClaudeWorkerAdapter({
     executable: process.execPath,
