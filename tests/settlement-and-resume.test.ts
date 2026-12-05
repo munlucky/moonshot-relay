@@ -236,18 +236,37 @@ test('FinalGate crash resume (0 worker calls), final-budget completion, model/ef
   assert.ok(fgResumed.snapshot.run.model === 'inherited-model');
   assert.ok(fgResumed.snapshot.run.effort === 'high');
 
-  // Settled final_gate direct resume (inFlightAttemptId === null) completes with 0 extra model calls even when budget is 1/1!
+  // Settled final_gate direct resume (status=running, executionPhase=final_gate, inFlightAttemptId=null)
+  // completes with 0 extra worker/Jev calls even when budget is 1/1!
+  let directJevCalls = 0;
+  const directRunner = new LoopRunner({
+    store,
+    budget: { maxSliceModelCalls: 1, maxTotalModelCalls: 1 },
+    adapter: {
+      async runTurn(req) {
+        resumedWorkerCalls += 1;
+        return readyOutcome(req, 2);
+      },
+    },
+    jevJudge: {
+      async judge() {
+        directJevCalls += 1;
+        return { action: 'continue_session', directive: 'Should not be called' };
+      },
+    },
+  });
   store.updateRunState({
     runId: 'fg-1',
-    status: 'paused_blocked',
+    status: 'running',
     executionPhase: 'final_gate',
     inFlightAttemptId: null,
-    haltReason: 'operator_pause_before_final_gate',
+    haltReason: null,
   });
-  const directFg = await resumedRunner.resumeRun({ runId: 'fg-1', landToTargetBranch: true });
+  const directFg = await directRunner.resumeRun({ runId: 'fg-1', landToTargetBranch: true });
   assert.equal(directFg.status, 'completed');
   assert.equal(directFg.landed, true);
   assert.equal(resumedWorkerCalls, 0);
+  assert.equal(directJevCalls, 0);
   assert.equal(await readFile(path.join(repo, 'value.txt'), 'utf8'), 'done');
 
   // CLI help & status smoke
@@ -255,4 +274,121 @@ test('FinalGate crash resume (0 worker calls), final-budget completion, model/ef
   const helpRes = await runRelayCli(['--help'], { emitOutput: (l) => out.push(l) });
   assert.equal(helpRes.exitCode, 0);
   assert.match(out.join('\n'), /--confirm-settled/);
+});
+
+test('FinalGate unsettled resume (--confirm-settled): Jev continue_session and new_session both execute worker before returning to verification', async (t) => {
+  for (const mode of ['continue_session', 'new_session'] as const) {
+    const repo = await createRepo(`relay-fg-jev-${mode}-repo-`);
+    const stateDir = await mkdtemp(path.join(os.tmpdir(), `relay-fg-jev-${mode}-state-`));
+    const store = new RunStore(path.join(stateDir, 'relay.sqlite'));
+    t.after(async () => {
+      store.close();
+      await safeRm(stateDir);
+      await safeRm(repo);
+    });
+
+    const contract = normalizeTaskContract({
+      taskId: `fg-jev-${mode}`,
+      objective: 'Verify Jev worker directives execute after unsettled final_gate',
+      slices: [{ sliceId: 's1', objective: 'Update value.txt', verificationCommands: [PASS_CMD] }],
+      finalGateCommands: [PASS_CMD],
+    });
+
+    const events: string[] = [];
+    const workerRequests: WorkerTurnRequest[] = [];
+    let finalGateAttempts = 0;
+
+    const realCollector = new ShellFactCollector();
+    const runner = new LoopRunner({
+      store,
+      adapter: {
+        async runTurn(req) {
+          workerRequests.push(req);
+          events.push(`worker:${workerRequests.length}`);
+          await writeFile(path.join(req.cwd, 'value.txt'), `done-${workerRequests.length}`);
+          return readyOutcome(req, workerRequests.length);
+        },
+      },
+      factCollector: {
+        async runChecks(input) {
+          events.push(`verify:${input.phase}`);
+          if (input.phase === 'final_gate') {
+            finalGateAttempts += 1;
+            if (finalGateAttempts === 1) {
+              return {
+                phase: 'final_gate',
+                allPassed: false,
+                allSettled: false,
+                checks: [{
+                  command: input.specs[0]?.command ?? PASS_CMD,
+                  exitCode: null,
+                  timedOut: true,
+                  processSettled: false,
+                  durationMs: 50,
+                  stdoutExcerpt: '',
+                  stderrExcerpt: 'hung final gate',
+                  passed: false,
+                }],
+              };
+            }
+          }
+          return realCollector.runChecks(input);
+        },
+      },
+      jevJudge: {
+        async judge() {
+          events.push(`jev:${mode}`);
+          if (mode === 'continue_session') {
+            return {
+              action: 'continue_session',
+              directive: 'Investigate interrupted final_gate and confirm value.txt before re-verifying.',
+            };
+          }
+          return {
+            action: 'new_session',
+            workspace: 'keep',
+            directive: 'Start fresh session to inspect interrupted final_gate and finalize value.txt.',
+          };
+        },
+      },
+    });
+
+    const halted = await runner.startRun({
+      runId: `run-${mode}`,
+      repoRoot: repo,
+      contract,
+      worktreesRoot: path.join(stateDir, 'wt'),
+    });
+    assert.equal(halted.status, 'halted_unsettled');
+    assert.equal(halted.snapshot.run.executionPhase, 'final_gate');
+    assert.deepEqual(events, ['worker:1', 'verify:slice', 'verify:final_gate']);
+
+    const resumed = await runner.resumeRun({
+      runId: `run-${mode}`,
+      confirmSettled: true,
+      landToTargetBranch: true,
+    });
+    assert.equal(resumed.status, 'completed');
+    assert.equal(resumed.landed, true);
+    assert.equal(resumed.workerTurnsExecuted, 1, `${mode}: worker must execute after Jev directive`);
+    assert.deepEqual(events, [
+      'worker:1',
+      'verify:slice',
+      'verify:final_gate',
+      `jev:${mode}`,
+      'worker:2',
+      'verify:slice',
+      'verify:final_gate',
+    ]);
+    assert.ok(
+      (workerRequests[1]?.prompt ?? '').includes('interrupted final_gate'),
+      `${mode}: worker prompt must include Jev directive`,
+    );
+    if (mode === 'new_session') {
+      assert.equal(workerRequests[1]?.resumeThreadId, null, 'new_session must start a fresh thread');
+    } else {
+      assert.equal(workerRequests[1]?.resumeThreadId, 'thread-1', 'continue_session must reuse existing thread');
+    }
+    assert.equal(await readFile(path.join(repo, 'value.txt'), 'utf8'), 'done-2');
+  }
 });

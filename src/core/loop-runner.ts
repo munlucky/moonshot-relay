@@ -371,6 +371,16 @@ export class LoopRunner {
       if (!answer) {
         return this.buildResult(run.runId, 0, null);
       }
+      const askedQuestion = run.pendingPrompt?.trim() || null;
+      const clarificationDirective = askedQuestion
+        ? [
+            'Clarification resolved:',
+            `Question asked to user: ${askedQuestion}`,
+            `User answer: ${answer}`,
+            '',
+            `Continue implementing slice "${activeSlice?.sliceId ?? 'current'}".`,
+          ].join('\n')
+        : `User clarification received:\n${answer}\n\nContinue implementing slice "${activeSlice?.sliceId ?? 'current'}".`;
       const nextPrompt = renderRunContext({
         target: 'worker',
         contract: run.contract,
@@ -379,7 +389,7 @@ export class LoopRunner {
         startBaselineSha: run.startBaselineSha,
         verifiedCheckpointSha: run.verifiedCheckpointSha,
         conditionalNotes: run.conditionalNotes,
-        directive: `User clarification received:\n${answer}\n\nContinue implementing slice "${activeSlice?.sliceId ?? 'current'}".`,
+        directive: clarificationDirective,
       });
       this.store.updateRunState({
         runId: run.runId,
@@ -387,7 +397,13 @@ export class LoopRunner {
         haltReason: null,
         pendingPrompt: nextPrompt,
       });
-    } else if (run.status === 'paused_judge_unavailable' || run.needsJevOnResume) {
+    } else if (
+      run.status === 'paused_blocked'
+      || run.status === 'paused_judge_unavailable'
+      || run.needsJevOnResume
+    ) {
+      const isBlockedResume = run.status === 'paused_blocked';
+      const previousBlockReason = run.haltReason?.trim() || 'unspecified_blocker';
       const lastAttempt = initialSnapshot.attempts[initialSnapshot.attempts.length - 1] ?? null;
       const lastVerifications = lastAttempt
         ? initialSnapshot.verifications.filter((v) => v.attemptId === lastAttempt.attemptId)
@@ -399,7 +415,7 @@ export class LoopRunner {
         needsJevOnResume: false,
       });
       pendingJev = {
-        trigger: 'resumed_judge_retry',
+        trigger: isBlockedResume ? 'resumed_from_blocked' : 'resumed_judge_retry',
         slice: activeSlice,
         attemptId: lastAttempt?.attemptId ?? null,
         attemptCommitSha: lastAttempt?.facts.attemptCommitSha ?? worktree.getHeadSha(),
@@ -410,7 +426,9 @@ export class LoopRunner {
         workerSignal: lastAttempt?.signals.workerSignal ?? null,
         rawWorkerMessage: lastAttempt?.signals.rawMessage ?? null,
         contextTokens: lastAttempt?.facts.usage?.contextTokens ?? null,
-        directive: 'Jev judgment previously failed transiently. Re-inspect the preserved state and choose the next action.',
+        directive: isBlockedResume
+          ? `Run was previously paused with block reason: "${previousBlockReason}". Operator requested resume without guaranteeing external resolution. Inspect current state and choose continue_session, new_session, ask_user, or pause_blocked if still blocked.`
+          : 'Jev judgment previously failed transiently. Re-inspect the preserved state and choose the next action.',
       };
     } else {
       this.store.updateRunState({
@@ -1092,6 +1110,12 @@ export class LoopRunner {
       ? [...run.conditionalNotes, decision.note]
       : [...run.conditionalNotes];
 
+    const targetSlice = input.request.slice ?? run.contract.slices[run.contract.slices.length - 1] ?? null;
+    if ((run.executionPhase === 'final_gate' || run.activeSliceId === null) && targetSlice) {
+      this.store.reactivateSliceForFinalGateRecovery(input.runId, targetSlice.sliceId);
+    }
+    const postPhaseSnapshot = this.store.getRunSnapshot(input.runId) ?? snapshot;
+
     if (decision.action === 'continue_session') {
       if (input.request.attemptId) {
         this.store.updateAttemptJevDecision({
@@ -1104,8 +1128,8 @@ export class LoopRunner {
       const nextPrompt = renderRunContext({
         target: 'worker',
         contract: run.contract,
-        activeSlice: input.request.slice,
-        completedSliceIds: completedSliceIdsOf(snapshot),
+        activeSlice: targetSlice,
+        completedSliceIds: completedSliceIdsOf(postPhaseSnapshot),
         startBaselineSha: run.startBaselineSha,
         verifiedCheckpointSha: run.verifiedCheckpointSha,
         lastAttemptCommitSha: input.request.attemptCommitSha,
@@ -1146,8 +1170,8 @@ export class LoopRunner {
     const nextPrompt = renderRunContext({
       target: 'worker',
       contract: run.contract,
-      activeSlice: input.request.slice,
-      completedSliceIds: completedSliceIdsOf(snapshot),
+      activeSlice: targetSlice,
+      completedSliceIds: completedSliceIdsOf(postPhaseSnapshot),
       startBaselineSha: run.startBaselineSha,
       verifiedCheckpointSha: run.verifiedCheckpointSha,
       lastAttemptCommitSha: input.request.attemptCommitSha,

@@ -179,14 +179,16 @@ test('E2E 2: Worker question is triaged by Jev first (self-resolved via continue
   });
 
   let turn = 0;
+  const seenPrompts: string[] = [];
   const adapter: WorkerAdapter = {
     async runTurn(req) {
       turn += 1;
+      seenPrompts.push(req.prompt);
       if (turn === 1) {
         return makeOutcome(req, turn, { status: 'question', summary: 'Should greeting.txt contain hello?' });
       }
       if (turn === 2) {
-        return makeOutcome(req, turn, { status: 'question', summary: 'Should we also include user custom signature?' });
+        return makeOutcome(req, turn, { status: 'question', summary: 'Which output format should greeting use?' });
       }
       await writeFile(path.join(req.cwd, 'greeting.txt'), 'hello\n');
       return makeOutcome(req, turn, { status: 'ready', summary: 'Wrote greeting.txt' });
@@ -202,8 +204,8 @@ test('E2E 2: Worker question is triaged by Jev first (self-resolved via continue
         // Resolved directly from contract without pausing!
         return { action: 'continue_session', directive: 'Yes, SOT specifies greeting.txt must contain hello.' };
       }
-      // Genuine user judgment required
-      return { action: 'ask_user', question: 'Do you want a custom signature in greeting.txt?' };
+      // Genuine user judgment required — Jev asks a distinct question from the worker's wording
+      return { action: 'ask_user', question: 'Should greeting.txt output plain text instead of JSON?' };
     },
   };
 
@@ -221,10 +223,112 @@ test('E2E 2: Worker question is triaged by Jev first (self-resolved via continue
 
   const completed = await runner.resumeRun({
     runId: 'e2e-question',
-    clarificationAnswer: 'No signature, just hello.',
+    clarificationAnswer: 'Yes',
   });
   assert.equal(completed.status, 'completed');
   assert.equal(completed.workerTurnsExecuted, 1);
+  // Scenario A: Next worker prompt MUST contain both Jev's exact question AND the short user answer
+  const resumedWorkerPrompt = seenPrompts[2] ?? '';
+  assert.ok(
+    resumedWorkerPrompt.includes('Should greeting.txt output plain text instead of JSON?'),
+    'Resumed worker prompt must include the exact question Jev asked the user',
+  );
+  assert.ok(resumedWorkerPrompt.includes('Yes'), 'Resumed worker prompt must include the user answer');
+});
+
+test('E2E 4: pause_blocked resume routes through Jev with block reason (continue_session and stay paused_blocked)', async (t) => {
+  const repoRoot = await createTempRepo('relay-e2e-4-repo-');
+  const stateDir = await mkdtemp(path.join(os.tmpdir(), 'relay-e2e-4-state-'));
+  const store = new RunStore(path.join(stateDir, 'relay.sqlite'));
+  t.after(async () => {
+    store.close();
+    await safeRm(stateDir);
+    await safeRm(repoRoot);
+  });
+
+  const contract = normalizeTaskContract({
+    taskId: 'blocked-resume',
+    objective: 'Write ready.txt after external blocker clears',
+    slices: [
+      {
+        sliceId: 's1',
+        objective: 'Create ready.txt',
+        verificationCommands: ['node -e "if (require(\'fs\').readFileSync(\'ready.txt\',\'utf8\').trim()!==\'ok\') process.exit(1)"'],
+      },
+    ],
+  });
+
+  let workerCalls = 0;
+  const workerPrompts: string[] = [];
+  const adapter: WorkerAdapter = {
+    async runTurn(req) {
+      workerCalls += 1;
+      workerPrompts.push(req.prompt);
+      if (workerCalls === 1) {
+        return makeOutcome(req, workerCalls, null, {
+          status: 'failed',
+          executionError: { code: 'upstream_503', message: 'Upstream API unavailable' },
+        });
+      }
+      await writeFile(path.join(req.cwd, 'ready.txt'), 'ok\n');
+      return makeOutcome(req, workerCalls, { status: 'ready', summary: 'Wrote ready.txt' });
+    },
+  };
+
+  let jevCalls = 0;
+  const seenJevContexts: Array<{ trigger: string | null | undefined; directive: string }> = [];
+  let resumeDecision: JevDecision = { action: 'pause_blocked', reason: 'Upstream API still returning 503' };
+
+  const jevJudge: JevJudge = {
+    async judge(input) {
+      jevCalls += 1;
+      seenJevContexts.push({ trigger: input.context.trigger, directive: input.context.directive });
+      if (jevCalls === 1) {
+        return { action: 'pause_blocked', reason: 'Upstream API 503 outage' };
+      }
+      return resumeDecision;
+    },
+  };
+
+  const runner = new LoopRunner({ store, adapter, jevJudge });
+  const blocked = await runner.startRun({
+    runId: 'e2e-blocked',
+    repoRoot,
+    contract,
+    worktreesRoot: path.join(stateDir, 'wt'),
+  });
+  assert.equal(blocked.status, 'paused_blocked');
+  assert.equal(blocked.haltReason, 'Upstream API 503 outage');
+  assert.equal(workerCalls, 1);
+  assert.equal(jevCalls, 1);
+
+  // Scenario B2: Resume with clean worktree while Jev decides blocker still holds -> 0 worker calls, stays paused_blocked
+  const stillBlocked = await runner.resumeRun({ runId: 'e2e-blocked' });
+  assert.equal(stillBlocked.status, 'paused_blocked');
+  assert.equal(stillBlocked.haltReason, 'Upstream API still returning 503');
+  assert.equal(stillBlocked.workerTurnsExecuted, 0);
+  assert.equal(workerCalls, 1, 'Worker must not run when Jev keeps run paused_blocked');
+  assert.equal(jevCalls, 2);
+  assert.equal(seenJevContexts[1]?.trigger, 'resumed_from_blocked');
+  assert.ok(seenJevContexts[1]?.directive.includes('Upstream API 503 outage'));
+
+  // Scenario B1: Resume again when Jev decides to proceed -> Jev gets latest block reason, worker receives new directive
+  resumeDecision = {
+    action: 'continue_session',
+    directive: 'Upstream API recovered; write ready.txt now.',
+  };
+  const resumed = await runner.resumeRun({ runId: 'e2e-blocked' });
+  assert.equal(resumed.status, 'completed');
+  assert.equal(resumed.workerTurnsExecuted, 1);
+  assert.equal(jevCalls, 3);
+  assert.equal(seenJevContexts[2]?.trigger, 'resumed_from_blocked');
+  assert.ok(seenJevContexts[2]?.directive.includes('Upstream API still returning 503'));
+  assert.ok(
+    (workerPrompts[1] ?? '').includes('Upstream API recovered; write ready.txt now.'),
+    'Worker must receive Jev new directive after blocked resume',
+  );
+  // Shared ModelGateway budget: 2 worker turns + 3 Jev calls = 5
+  assert.equal(resumed.snapshot.run.totalModelCalls, 5);
 });
 
 test('E2E 3: Malformed worker signal, restore_checkpoint after read-only inspection, verification_mutated_worktree, and Jev retry/unavailable pause', async (t) => {
