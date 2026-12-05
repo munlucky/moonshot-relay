@@ -183,3 +183,78 @@ test('CodexWorkerAdapter, CodexJevJudge & ShellFactCollector: pre-abort, turn.er
   assert.deepEqual(archiveRpcs.map((r) => r.method), ['initialize', 'initialized', 'thread/archive']);
   assert.equal(archiveRpcs[2]?.params.threadId, 't-archive-42');
 });
+
+test('CodexWorkerAdapter idle check: resets on incoming activity beyond idleTimeoutMs and interrupts only when truly idle', async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'relay-v2-idle-'));
+  t.after(() => safeRm(dir));
+
+  const serverPath = path.join(dir, 'mock-idle-codex.cjs');
+  await writeFile(serverPath, `
+    const rl = require('node:readline').createInterface({ input: process.stdin });
+    const mode = process.argv[2];
+    const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n');
+    rl.on('line', (line) => {
+      if (!line.trim()) return;
+      const m = JSON.parse(line);
+      if (m.method === 'initialize') { send({ id: m.id, result: {} }); return; }
+      if (m.method === 'thread/start') { send({ id: m.id, result: { thread: { id: 't-idle' } } }); return; }
+      if (m.method === 'turn/interrupt') {
+        send({ id: m.id, result: {} });
+        send({ method: 'turn/completed', params: { threadId: 't-idle', turn: { id: 'u-idle', status: 'interrupted' } } });
+        return;
+      }
+      if (m.method === 'turn/start') {
+        send({ id: m.id, result: { turn: { id: 'u-idle' } } });
+        if (mode === 'active') {
+          let ticks = 0;
+          const iv = setInterval(() => {
+            ticks += 1;
+            send({ method: 'item/updated', params: { threadId: 't-idle', turnId: 'u-idle', tick: ticks } });
+            if (ticks >= 5) {
+              clearInterval(iv);
+              send({
+                method: 'item/completed',
+                params: {
+                  threadId: 't-idle',
+                  turnId: 'u-idle',
+                  item: {
+                    id: 'i-final',
+                    type: 'agentMessage',
+                    phase: 'final_answer',
+                    text: JSON.stringify({ status: 'ready', summary: 'Completed after continuous activity' }),
+                  },
+                },
+              });
+              send({ method: 'turn/completed', params: { threadId: 't-idle', turn: { id: 'u-idle', status: 'completed' } } });
+            }
+          }, 50);
+        }
+        // mode === 'hang': stay silent until interrupted
+      }
+    });
+  `, 'utf8');
+
+  // 1. Active turn runs ~250ms (> 140ms idle check) with events every 50ms -> must complete without interruption
+  const activeAdapter = new CodexWorkerAdapter({
+    executable: process.execPath,
+    args: [serverPath, 'active'],
+    idleTimeoutMs: 140,
+  });
+  const activeOut = await activeAdapter.runTurn({ runId: 'idle-active', cwd: dir, prompt: 'work' });
+  assert.equal(activeOut.status, 'completed');
+  assert.equal(activeOut.turnSettled, true);
+  assert.equal(activeOut.executionError, null);
+  assert.equal(activeOut.signal?.status, 'ready');
+
+  // 2. Truly idle/hung turn emits no events for 140ms -> must interrupt with codex_turn_idle_timeout
+  const hangAdapter = new CodexWorkerAdapter({
+    executable: process.execPath,
+    args: [serverPath, 'hang'],
+    idleTimeoutMs: 140,
+  });
+  const hangOut = await hangAdapter.runTurn({ runId: 'idle-hang', cwd: dir, prompt: 'hang' });
+  assert.equal(hangOut.status, 'interrupted');
+  assert.equal(hangOut.turnSettled, true);
+  assert.equal(hangOut.executionError?.code, 'codex_turn_idle_timeout');
+  assert.match(hangOut.executionError?.message ?? '', /no activity for 140ms/);
+});

@@ -29,6 +29,8 @@ export interface CodexWorkerAdapterOptions {
   model?: string;
   effort?: string;
   requestTimeoutMs?: number;
+  idleTimeoutMs?: number;
+  /** @deprecated Alias for `idleTimeoutMs`. */
   turnTimeoutMs?: number;
   interruptGraceMs?: number;
   shutdownGraceMs?: number;
@@ -61,7 +63,7 @@ export interface ReadOnlyStructuredRunner {
 }
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 15_000;
-const DEFAULT_TURN_TIMEOUT_MS = 600_000;
+const DEFAULT_IDLE_TIMEOUT_MS = 600_000;
 const DEFAULT_INTERRUPT_GRACE_MS = 3_000;
 const DEFAULT_SHUTDOWN_GRACE_MS = 3_000;
 const MAX_LINE_BYTES = 4 * 1024 * 1024;
@@ -473,7 +475,7 @@ export class CodexWorkerAdapter implements WorkerAdapter, ReadOnlyStructuredRunn
     const model = asNonEmptyString(input.model) ?? asNonEmptyString(this.options.model);
     const effort = asNonEmptyString(input.effort) ?? asNonEmptyString(this.options.effort);
     const requestTimeoutMs = this.options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
-    const turnTimeoutMs = input.timeoutMs ?? this.options.turnTimeoutMs ?? DEFAULT_TURN_TIMEOUT_MS;
+    const idleTimeoutMs = input.timeoutMs ?? this.options.idleTimeoutMs ?? this.options.turnTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS;
     const interruptGraceMs = this.options.interruptGraceMs ?? DEFAULT_INTERRUPT_GRACE_MS;
     const shutdownGraceMs = this.options.shutdownGraceMs ?? DEFAULT_SHUTDOWN_GRACE_MS;
     const clientName = this.options.clientName ?? 'moonshot-relay';
@@ -518,6 +520,23 @@ export class CodexWorkerAdapter implements WorkerAdapter, ReadOnlyStructuredRunn
     const turnDonePromise = new Promise<WorkerTurnStatus>((resolve) => {
       resolveTurnDone = resolve;
     });
+
+    let idleTimer: ReturnType<typeof setTimeout> | null = null;
+    let resolveIdleTimeout: (() => void) | null = null;
+    const clearIdleTimer = (): void => {
+      if (idleTimer !== null) {
+        clearTimeout(idleTimer);
+        idleTimer = null;
+      }
+    };
+    const resetIdleTimer = (): void => {
+      if (!resolveIdleTimeout || turnCompleted || childClosed) return;
+      clearIdleTimer();
+      idleTimer = setTimeout(() => {
+        idleTimer = null;
+        resolveIdleTimeout?.();
+      }, idleTimeoutMs);
+    };
 
     const rejectAllPending = (err: Error): void => {
       for (const [, entry] of pending) {
@@ -608,6 +627,7 @@ export class CodexWorkerAdapter implements WorkerAdapter, ReadOnlyStructuredRunn
           try {
             const parsed = asRecord(JSON.parse(line)) as ServerMessage | null;
             if (parsed) {
+              resetIdleTimer();
               if (typeof parsed.id === 'number' && pending.has(parsed.id)) {
                 const entry = pending.get(parsed.id)!;
                 pending.delete(parsed.id);
@@ -796,19 +816,20 @@ export class CodexWorkerAdapter implements WorkerAdapter, ReadOnlyStructuredRunn
             await sendInterruptIfAddressable();
           }
 
+          const idlePromise = new Promise<{ kind: 'idle_timeout' }>((resolve) => {
+            resolveIdleTimeout = () => resolve({ kind: 'idle_timeout' });
+          });
+          resetIdleTimer();
+
           const raceResult = await Promise.race<
             | { kind: 'turn'; status: WorkerTurnStatus }
             | { kind: 'closed' }
-            | { kind: 'timeout' }
+            | { kind: 'idle_timeout' }
             | { kind: 'abort' }
           >([
             turnDonePromise.then((status) => ({ kind: 'turn' as const, status })),
             closedPromise.then(() => ({ kind: 'closed' as const })),
-            new Promise<{ kind: 'timeout' }>((resolve) => {
-              const t = setTimeout(() => resolve({ kind: 'timeout' }), turnTimeoutMs);
-              void turnDonePromise.finally(() => clearTimeout(t));
-              void closedPromise.finally(() => clearTimeout(t));
-            }),
+            idlePromise,
             ...(input.signal
               ? [new Promise<{ kind: 'abort' }>((resolve) => {
                   if (input.signal!.aborted) {
@@ -819,14 +840,15 @@ export class CodexWorkerAdapter implements WorkerAdapter, ReadOnlyStructuredRunn
                 })]
               : []),
           ]);
+          clearIdleTimer();
 
           if (raceResult.kind === 'turn') {
             finalStatus = raceResult.status;
-          } else if (raceResult.kind === 'timeout' || raceResult.kind === 'abort') {
+          } else if (raceResult.kind === 'idle_timeout' || raceResult.kind === 'abort') {
             executionError = executionError ?? {
-              code: raceResult.kind === 'timeout' ? 'codex_turn_timeout' : 'codex_turn_aborted',
-              message: raceResult.kind === 'timeout'
-                ? `Codex turn timed out after ${turnTimeoutMs}ms`
+              code: raceResult.kind === 'idle_timeout' ? 'codex_turn_idle_timeout' : 'codex_turn_aborted',
+              message: raceResult.kind === 'idle_timeout'
+                ? `Codex turn had no activity for ${idleTimeoutMs}ms`
                 : 'Codex turn aborted by Host signal',
             };
             await sendInterruptIfAddressable();
@@ -848,6 +870,8 @@ export class CodexWorkerAdapter implements WorkerAdapter, ReadOnlyStructuredRunn
         message: error instanceof Error ? error.message : String(error),
       };
     } finally {
+      clearIdleTimer();
+      resolveIdleTimeout = null;
       if (input.signal) {
         input.signal.removeEventListener('abort', onAbort);
       }
