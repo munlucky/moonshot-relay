@@ -13,7 +13,22 @@ import {
   type WorkerUsage,
 } from '../contracts/worker-contract.js';
 
-type RecordValue = Record<string, unknown>;
+import {
+  asNonEmptyString,
+  asRecord,
+  createIdleWatchdog,
+  createNdjsonLineParser,
+  DEFAULT_IDLE_TIMEOUT_MS,
+  DEFAULT_SHUTDOWN_GRACE_MS,
+  MAX_LINE_BYTES,
+  mergeWorkerUsage,
+  normalizeErrorCode,
+  stopProcessGracefully,
+  toNonNegInt,
+  waitWithTimeout,
+  type RecordValue,
+} from './adapter-runtime.js';
+
 type ServerMessage = RecordValue & { id?: unknown; method?: unknown; params?: unknown };
 
 export type SpawnAppServerFn = (
@@ -63,20 +78,7 @@ export interface ReadOnlyStructuredRunner {
 }
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 15_000;
-const DEFAULT_IDLE_TIMEOUT_MS = 600_000;
 const DEFAULT_INTERRUPT_GRACE_MS = 3_000;
-const DEFAULT_SHUTDOWN_GRACE_MS = 3_000;
-const MAX_LINE_BYTES = 4 * 1024 * 1024;
-
-const asRecord = (value: unknown): RecordValue | null => (
-  value !== null && typeof value === 'object' && !Array.isArray(value)
-    ? value as RecordValue
-    : null
-);
-
-const asNonEmptyString = (value: unknown): string | null => (
-  typeof value === 'string' && value.trim().length > 0 ? value.trim() : null
-);
 
 const isFile = async (filePath: string): Promise<boolean> => {
   try {
@@ -172,20 +174,6 @@ const resolveCodexExecutable = async (
   return process.platform === 'win32'
     ? resolveWindowsCodexExecutable(cwd, env)
     : resolvePosixCodexExecutable(cwd, env);
-};
-
-const waitWithTimeout = async <T>(promise: Promise<T>, timeoutMs: number): Promise<T | null> => {
-  let timer: ReturnType<typeof setTimeout> | null = null;
-  try {
-    return await Promise.race([
-      promise,
-      new Promise<null>((resolve) => {
-        timer = setTimeout(() => resolve(null), timeoutMs);
-      }),
-    ]);
-  } finally {
-    if (timer) clearTimeout(timer);
-  }
 };
 
 interface InternalTurnResult {
@@ -521,22 +509,7 @@ export class CodexWorkerAdapter implements WorkerAdapter, ReadOnlyStructuredRunn
       resolveTurnDone = resolve;
     });
 
-    let idleTimer: ReturnType<typeof setTimeout> | null = null;
-    let resolveIdleTimeout: (() => void) | null = null;
-    const clearIdleTimer = (): void => {
-      if (idleTimer !== null) {
-        clearTimeout(idleTimer);
-        idleTimer = null;
-      }
-    };
-    const resetIdleTimer = (): void => {
-      if (!resolveIdleTimeout || turnCompleted || childClosed) return;
-      clearIdleTimer();
-      idleTimer = setTimeout(() => {
-        idleTimer = null;
-        resolveIdleTimeout?.();
-      }, idleTimeoutMs);
-    };
+    const watchdog = createIdleWatchdog(idleTimeoutMs, () => !turnCompleted && !childClosed);
 
     const rejectAllPending = (err: Error): void => {
       for (const [, entry] of pending) {
@@ -570,18 +543,12 @@ export class CodexWorkerAdapter implements WorkerAdapter, ReadOnlyStructuredRunn
         const tokenUsage = asRecord(params.tokenUsage);
         const total = asRecord(tokenUsage?.total);
         const last = asRecord(tokenUsage?.last);
-        const toNum = (val: unknown): number | null => (
-          typeof val === 'number' && Number.isSafeInteger(val) && val >= 0 ? val : null
-        );
-        const lastTotal = toNum(last?.totalTokens);
-        usage = {
-          inputTokens: toNum(total?.inputTokens),
-          cachedInputTokens: toNum(total?.cachedInputTokens),
-          outputTokens: toNum(total?.outputTokens),
-          contextTokens: (lastTotal !== null && lastTotal > 0)
-            ? lastTotal
-            : (usage?.contextTokens ?? lastTotal),
-        };
+        usage = mergeWorkerUsage(usage, {
+          inputTokens: toNonNegInt(total?.inputTokens),
+          cachedInputTokens: toNonNegInt(total?.cachedInputTokens),
+          outputTokens: toNonNegInt(total?.outputTokens),
+          contextTokens: toNonNegInt(last?.totalTokens),
+        });
         return;
       }
 
@@ -607,9 +574,10 @@ export class CodexWorkerAdapter implements WorkerAdapter, ReadOnlyStructuredRunn
 
         const turnErr = asRecord(turnObj?.error);
         if (turnErr || status === 'failed') {
-          const errCode = asNonEmptyString(turnErr?.codexErrorInfo)
-            ?? asNonEmptyString(turnErr?.code)
-            ?? 'codex_turn_failed';
+          const errCode = normalizeErrorCode(
+            asNonEmptyString(turnErr?.codexErrorInfo) ?? asNonEmptyString(turnErr?.code),
+            'codex_turn_failed',
+          );
           const errMessage = asNonEmptyString(turnErr?.message)
             ?? 'Codex turn completed with failed status';
           executionError = executionError ?? { code: errCode, message: errMessage };
@@ -618,43 +586,24 @@ export class CodexWorkerAdapter implements WorkerAdapter, ReadOnlyStructuredRunn
       }
     };
 
-    let stdoutBuffer = '';
     child.stdout.setEncoding('utf8');
-    child.stdout.on('data', (chunk: string) => {
-      stdoutBuffer += chunk;
-      let newlineIdx = stdoutBuffer.indexOf('\n');
-      while (newlineIdx >= 0) {
-        const line = stdoutBuffer.slice(0, newlineIdx).trim();
-        stdoutBuffer = stdoutBuffer.slice(newlineIdx + 1);
-        if (line.length > 0) {
-          try {
-            const parsed = asRecord(JSON.parse(line)) as ServerMessage | null;
-            if (parsed) {
-              resetIdleTimer();
-              if (typeof parsed.id === 'number' && pending.has(parsed.id)) {
-                const entry = pending.get(parsed.id)!;
-                pending.delete(parsed.id);
-                clearTimeout(entry.timer);
-                if (parsed.error != null) {
-                  const errObj = asRecord(parsed.error);
-                  entry.reject(new Error(asNonEmptyString(errObj?.message) ?? 'codex_rpc_error'));
-                } else {
-                  entry.resolve(asRecord(parsed.result) ?? {});
-                }
-              } else {
-                handleNotification(parsed);
-              }
-            }
-          } catch {
-            // Ignore non-JSON diagnostic noise on stdout
-          }
+    child.stdout.on('data', createNdjsonLineParser((parsed) => {
+      watchdog.reset();
+      const msg = parsed as ServerMessage;
+      if (typeof msg.id === 'number' && pending.has(msg.id)) {
+        const entry = pending.get(msg.id)!;
+        pending.delete(msg.id);
+        clearTimeout(entry.timer);
+        if (msg.error != null) {
+          const errObj = asRecord(msg.error);
+          entry.reject(new Error(asNonEmptyString(errObj?.message) ?? 'codex_rpc_error'));
+        } else {
+          entry.resolve(asRecord(msg.result) ?? {});
         }
-        newlineIdx = stdoutBuffer.indexOf('\n');
+      } else {
+        handleNotification(msg);
       }
-      if (Buffer.byteLength(stdoutBuffer, 'utf8') > MAX_LINE_BYTES) {
-        stdoutBuffer = '';
-      }
-    });
+    }));
 
     child.stderr.setEncoding('utf8');
     child.stderr.on('data', () => {
@@ -709,22 +658,7 @@ export class CodexWorkerAdapter implements WorkerAdapter, ReadOnlyStructuredRunn
       }
       const graceful = await waitWithTimeout(closedPromise, Math.min(400, shutdownGraceMs));
       if (graceful !== null || childClosed) return true;
-
-      try {
-        child.kill('SIGTERM');
-      } catch {
-        // Ignore
-      }
-      const afterTerm = await waitWithTimeout(closedPromise, Math.max(200, Math.floor(shutdownGraceMs / 2)));
-      if (afterTerm !== null || childClosed) return true;
-
-      try {
-        child.kill('SIGKILL');
-      } catch {
-        // Ignore
-      }
-      const afterKill = await waitWithTimeout(closedPromise, Math.max(200, Math.ceil(shutdownGraceMs / 2)));
-      return afterKill !== null || childClosed;
+      return stopProcessGracefully(child, closedPromise, () => childClosed, shutdownGraceMs);
     };
 
     let interruptRequested = false;
@@ -819,10 +753,7 @@ export class CodexWorkerAdapter implements WorkerAdapter, ReadOnlyStructuredRunn
             await sendInterruptIfAddressable();
           }
 
-          const idlePromise = new Promise<{ kind: 'idle_timeout' }>((resolve) => {
-            resolveIdleTimeout = () => resolve({ kind: 'idle_timeout' });
-          });
-          resetIdleTimer();
+          watchdog.reset();
 
           const raceResult = await Promise.race<
             | { kind: 'turn'; status: WorkerTurnStatus }
@@ -832,7 +763,7 @@ export class CodexWorkerAdapter implements WorkerAdapter, ReadOnlyStructuredRunn
           >([
             turnDonePromise.then((status) => ({ kind: 'turn' as const, status })),
             closedPromise.then(() => ({ kind: 'closed' as const })),
-            idlePromise,
+            watchdog.promise,
             ...(input.signal
               ? [new Promise<{ kind: 'abort' }>((resolve) => {
                   if (input.signal!.aborted) {
@@ -843,7 +774,7 @@ export class CodexWorkerAdapter implements WorkerAdapter, ReadOnlyStructuredRunn
                 })]
               : []),
           ]);
-          clearIdleTimer();
+          watchdog.clear();
 
           if (raceResult.kind === 'turn') {
             finalStatus = raceResult.status;
@@ -873,8 +804,7 @@ export class CodexWorkerAdapter implements WorkerAdapter, ReadOnlyStructuredRunn
         message: error instanceof Error ? error.message : String(error),
       };
     } finally {
-      clearIdleTimer();
-      resolveIdleTimeout = null;
+      watchdog.clear();
       if (input.signal) {
         input.signal.removeEventListener('abort', onAbort);
       }
