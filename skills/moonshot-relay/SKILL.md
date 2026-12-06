@@ -24,10 +24,10 @@ The `relay` process owns Worktree isolation, Codex worker turns, Host verificati
        - `finalGate` *(optional)*: include only for multi-slice integration checks; omit for single-slice runs (identical single-slice `finalGate` commands are deduplicated automatically)
 
 2. **Execute via `relay` CLI**
-   - Pass `--agent` matching your current host client by default (`codex` in Codex, `claude` in Claude Code, `agy` in Antigravity) unless the user explicitly asks for another agent.
+   - Pass `--agent` matching your current host client by default (`codex` in Codex, `claude` in Claude Code, `agy` in Antigravity, `qwen` in Qwen Code, `ade` in Ade) unless the user explicitly asks for another agent.
    - Start a new run (always pass the original repository path to `--repo`; never pass a `~/.moonshot-relay/worktrees/...` path—use `--base-ref <commit-sha>` to build on an unlanded run):
      ```sh
-     relay run --repo <repo-dir> --contract <contract-dir> [--agent <codex|claude|agy>] [--base-ref <ref>] [--model <id>] [--effort <level>] [--land] [--target-branch <branch>] --json
+     relay run --repo <repo-dir> --contract <contract-dir> [--agent <codex|claude|agy|qwen|ade>] [--base-ref <ref>] [--model <id>] [--effort <level>] [--land] [--target-branch <branch>] --json
      ```
    - Check status:
      ```sh

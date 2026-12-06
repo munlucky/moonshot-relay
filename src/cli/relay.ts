@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { AgyWorkerAdapter } from '../adapters/agy-adapter.js';
 import { ClaudeWorkerAdapter } from '../adapters/claude-adapter.js';
 import { CodexWorkerAdapter, type ReadOnlyStructuredRunner } from '../adapters/codex-adapter.js';
+import { QwenWorkerAdapter } from '../adapters/qwen-adapter.js';
 import type { BudgetPolicy, RetryPolicy, SessionTransitionPolicy } from '../contracts/policy.js';
 import { loadTaskContractFromDir } from '../contracts/task-contract.js';
 import type { WorkerAdapter } from '../contracts/worker-contract.js';
@@ -38,7 +39,7 @@ const defaultStateDir = (env: NodeJS.ProcessEnv): string => {
   return path.join(os.homedir(), '.moonshot-relay');
 };
 
-const VALID_AGENTS = new Set<AgentKind>(['codex', 'claude', 'agy']);
+const VALID_AGENTS = new Set<AgentKind>(['codex', 'claude', 'agy', 'qwen', 'ade']);
 
 const parseAgentKind = (raw: string | null): AgentKind | null => {
   if (!raw) return null;
@@ -46,16 +47,39 @@ const parseAgentKind = (raw: string | null): AgentKind | null => {
   return VALID_AGENTS.has(normalized) ? normalized : null;
 };
 
-const createAdapterPair = (agent: AgentKind): { adapter: WorkerAdapter; runner: ReadOnlyStructuredRunner } => {
+const createAdapterPair = (
+  agent: AgentKind,
+  env: NodeJS.ProcessEnv,
+): { adapter: WorkerAdapter; runner: ReadOnlyStructuredRunner } => {
   if (agent === 'claude') {
-    const adapter = new ClaudeWorkerAdapter();
+    const adapter = new ClaudeWorkerAdapter({ env });
     return { adapter, runner: adapter };
   }
   if (agent === 'agy') {
-    const adapter = new AgyWorkerAdapter();
+    const adapter = new AgyWorkerAdapter({ env });
     return { adapter, runner: adapter };
   }
-  const adapter = new CodexWorkerAdapter();
+  if (agent === 'qwen') {
+    const executable = env.MOONSHOT_RELAY_QWEN_BIN?.trim() || 'qwen';
+    const adapter = new QwenWorkerAdapter({
+      executable,
+      agentPrefix: 'qwen',
+      agentLabel: 'Qwen',
+      env,
+    });
+    return { adapter, runner: adapter };
+  }
+  if (agent === 'ade') {
+    const executable = env.MOONSHOT_RELAY_ADE_BIN?.trim() || 'ade';
+    const adapter = new QwenWorkerAdapter({
+      executable,
+      agentPrefix: 'ade',
+      agentLabel: 'Ade',
+      env,
+    });
+    return { adapter, runner: adapter };
+  }
+  const adapter = new CodexWorkerAdapter({ env });
   return { adapter, runner: adapter };
 };
 
@@ -63,7 +87,7 @@ const usageText = (): string => [
   'relay <command> [options]',
   '',
   'Commands:',
-  '  run     --repo <dir> --contract <dir> [--state-dir <dir>] [--run-id <id>] [--agent <codex|claude|agy>] [--base-ref <ref>] [--model <id>] [--effort <level>] [--land] [--target-branch <branch>] [--json]',
+  '  run     --repo <dir> --contract <dir> [--state-dir <dir>] [--run-id <id>] [--agent <codex|claude|agy|qwen|ade>] [--base-ref <ref>] [--model <id>] [--effort <level>] [--land] [--target-branch <branch>] [--json]',
   '  resume  --run-id <id> [--state-dir <dir>] [--answer <text>] [--confirm-settled] [--model <id>] [--effort <level>] [--land] [--json]',
   '  status  [--run-id <id>] [--state-dir <dir>] [--json]',
   '  clean   --run-id <id> [--state-dir <dir>] [--json]',
@@ -173,10 +197,10 @@ export async function runRelayCli(
     }
 
     const buildRunnerForAgent = (agent: AgentKind): LoopRunner => {
-      const pair = deps.adapter ? null : createAdapterPair(agent);
+      const pair = deps.adapter ? null : createAdapterPair(agent, env);
       const adapter = deps.adapter ?? pair!.adapter;
       const jevJudge = deps.jevJudge
-        ?? new CodexJevJudge({ runner: pair?.runner ?? createAdapterPair(agent).runner });
+        ?? new CodexJevJudge({ runner: pair?.runner ?? createAdapterPair(agent, env).runner });
 
       return new LoopRunner({
         store,
@@ -199,7 +223,7 @@ export async function runRelayCli(
       const rawAgent = getArgValue(argv, '--agent');
       const agent = rawAgent ? parseAgentKind(rawAgent) : 'codex';
       if (!agent) {
-        emitError(`Invalid --agent value "${rawAgent}". Expected one of: codex, claude, agy`);
+        emitError(`Invalid --agent value "${rawAgent}". Expected one of: codex, claude, agy, qwen, ade`);
         return { exitCode: 1 };
       }
       const runner = buildRunnerForAgent(agent);

@@ -23,7 +23,7 @@ export type RunStatus =
 export type ExecutionPhase = 'slice_execution' | 'final_gate';
 export type SliceStatus = 'pending' | 'active' | 'completed';
 export type RestoreAction = 'none' | 'keep' | 'restore_checkpoint';
-export type AgentKind = 'codex' | 'claude' | 'agy';
+export type AgentKind = 'codex' | 'claude' | 'agy' | 'qwen' | 'ade';
 
 export interface RunRecord {
   runId: string;

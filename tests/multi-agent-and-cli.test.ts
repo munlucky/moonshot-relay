@@ -1,13 +1,14 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { AgyWorkerAdapter } from '../src/adapters/agy-adapter.js';
 import { ClaudeWorkerAdapter } from '../src/adapters/claude-adapter.js';
+import { QwenWorkerAdapter, resolveQwenInvocation } from '../src/adapters/qwen-adapter.js';
 import { runRelayCli } from '../src/cli/relay.js';
 import { normalizeTaskContract } from '../src/contracts/task-contract.js';
 import { CodexJevJudge } from '../src/core/jev-judge.js';
@@ -474,4 +475,310 @@ test('Nested relay worktree guard, --base-ref, RunStore agent migration, and rel
   );
   assert.equal(okClean.exitCode, 0);
   assert.equal(existsSync(wt1.worktreePath), false);
+});
+
+test('QwenWorkerAdapter: stream-json worker turn, resume, read-only Jev, raw pass-through, and error object', async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'relay-v2-qwen-'));
+  t.after(() => safeRm(dir));
+
+  const mockPath = path.join(dir, 'mock-qwen.cjs');
+  await writeFile(mockPath, `
+    const fs = require('node:fs');
+    const log = process.argv[2];
+    const mode = process.argv[3];
+    const cliArgs = process.argv.slice(4);
+    let stdinData = '';
+    process.stdin.setEncoding('utf8');
+    process.stdin.on('data', (c) => { stdinData += c; });
+    process.stdin.on('end', () => {
+      fs.writeFileSync(
+        log,
+        JSON.stringify({
+          cliArgs,
+          stdinData,
+          suppressYoloWarning: process.env.QWEN_CODE_SUPPRESS_YOLO_WARNING,
+        }),
+        'utf8',
+      );
+      const send = (o) => process.stdout.write(JSON.stringify(o) + '\\n');
+      if (mode === 'worker') {
+        send({
+          type: 'assistant',
+          session_id: 'qwen-sess-1',
+          parent_tool_use_id: 'subagent-1',
+          message: { usage: { input_tokens: 9999, output_tokens: 999 } },
+        });
+        send({
+          type: 'assistant',
+          session_id: 'qwen-sess-1',
+          parent_tool_use_id: null,
+          message: { usage: { input_tokens: 1000, cache_read_input_tokens: 250, output_tokens: 80 } },
+        });
+        send({
+          type: 'result',
+          subtype: 'success',
+          is_error: false,
+          session_id: 'qwen-sess-1',
+          result: JSON.stringify({ status: 'ready', summary: 'Qwen finished slice' }),
+          usage: { input_tokens: 1000, cache_read_input_tokens: 250, output_tokens: 80 },
+        });
+        return;
+      }
+      if (mode === 'jev') {
+        send({
+          type: 'result',
+          subtype: 'success',
+          is_error: false,
+          session_id: 'qwen-jev-1',
+          result: JSON.stringify({
+            decision: { action: 'approve_completion', summary: 'Verified by Qwen Jev' },
+          }),
+        });
+        return;
+      }
+      if (mode === 'raw_prose') {
+        send({
+          type: 'result',
+          subtype: 'success',
+          is_error: false,
+          session_id: 'qwen-sess-2',
+          result: 'Here is my update:\\n{"status":"ready","summary":"wrapped in prose"}',
+        });
+        return;
+      }
+      if (mode === 'error_obj') {
+        send({
+          type: 'result',
+          subtype: 'error_during_execution',
+          is_error: true,
+          session_id: 'qwen-err-1',
+          error: { message: 'Model backend unavailable' },
+        });
+        return;
+      }
+    });
+  `, 'utf8');
+
+  const log1 = path.join(dir, 'log1.json');
+  const workerAdapter = new QwenWorkerAdapter({
+    executable: process.execPath,
+    args: [mockPath, log1, 'worker'],
+  });
+  const res1 = await workerAdapter.runTurn({
+    runId: 'r-qwen-1',
+    cwd: dir,
+    prompt: 'Implement feature',
+    developerInstructions: 'Follow SOT strictly',
+    model: 'qwen3-coder',
+    resumeThreadId: 'qwen-prev-1',
+  });
+
+  assert.equal(res1.turnSettled, true);
+  assert.equal(res1.status, 'completed');
+  assert.equal(res1.threadId, 'qwen-sess-1');
+  assert.equal(res1.signalStatus, 'valid');
+  assert.deepEqual(res1.signal, { status: 'ready', summary: 'Qwen finished slice' });
+  assert.equal(res1.usage?.contextTokens, 1250);
+
+  const rec1 = JSON.parse(await readFile(log1, 'utf8')) as {
+    cliArgs: string[];
+    stdinData: string;
+    suppressYoloWarning: string;
+  };
+  assert.equal(rec1.suppressYoloWarning, '1');
+  assert.ok(rec1.cliArgs.includes('-o') && rec1.cliArgs.includes('stream-json'));
+  assert.ok(rec1.cliArgs.includes('--approval-mode') && rec1.cliArgs.includes('yolo'));
+  assert.ok(!rec1.cliArgs.includes('--safe-mode'));
+  assert.ok(rec1.cliArgs.includes('-r') && rec1.cliArgs.includes('qwen-prev-1'));
+  assert.ok(rec1.cliArgs.includes('-m') && rec1.cliArgs.includes('qwen3-coder'));
+  assert.ok(rec1.cliArgs.includes('-p'));
+  assert.match(rec1.stdinData, /\[System Instructions\]/);
+  assert.match(rec1.stdinData, /\[Required Output JSON Schema\]/);
+  assert.match(rec1.stdinData, /"enum": \[\s*"continue",\s*"ready",\s*"question"\s*\]/);
+
+  const log2 = path.join(dir, 'log2.json');
+  const jevAdapter = new QwenWorkerAdapter({
+    executable: process.execPath,
+    args: [mockPath, log2, 'jev'],
+    agentPrefix: 'ade',
+    agentLabel: 'Ade',
+  });
+  const judge = new CodexJevJudge({ runner: jevAdapter });
+  const contract = normalizeTaskContract({
+    taskId: 't-qwen',
+    objective: 'Final review',
+    slices: [{ sliceId: 's1', objective: 's1', skipVerification: true }],
+  });
+  const decision = await judge.judge({
+    runId: 'r-qwen-1',
+    worktreePath: dir,
+    context: {
+      target: 'jev',
+      contract,
+      activeSlice: null,
+      completedSliceIds: ['s1'],
+      startBaselineSha: 'abc',
+      verifiedCheckpointSha: 'def',
+      lastAttemptCommitSha: 'def',
+      trigger: 'final_acceptance_review',
+      conditionalNotes: [],
+      directive: 'Final review',
+    },
+  });
+  assert.deepEqual(decision, { action: 'approve_completion', summary: 'Verified by Qwen Jev' });
+  const rec2 = JSON.parse(await readFile(log2, 'utf8')) as { cliArgs: string[]; stdinData: string };
+  assert.ok(rec2.cliArgs.includes('--approval-mode') && rec2.cliArgs.includes('plan'));
+  assert.ok(rec2.cliArgs.includes('--safe-mode'));
+  assert.ok(!rec2.cliArgs.includes('-r'));
+  assert.match(rec2.stdinData, /approve_completion/);
+
+  const log3 = path.join(dir, 'log3.json');
+  const proseAdapter = new QwenWorkerAdapter({
+    executable: process.execPath,
+    args: [mockPath, log3, 'raw_prose'],
+  });
+  const res3 = await proseAdapter.runTurn({ runId: 'r-qwen-2', cwd: dir, prompt: 'Test raw pass-through' });
+  assert.equal(res3.signalStatus, 'invalid');
+  assert.equal(res3.rawMessage, 'Here is my update:\n{"status":"ready","summary":"wrapped in prose"}');
+
+  const log4 = path.join(dir, 'log4.json');
+  const errAdapter = new QwenWorkerAdapter({
+    executable: process.execPath,
+    args: [mockPath, log4, 'error_obj'],
+    agentPrefix: 'ade',
+    agentLabel: 'Ade',
+  });
+  const res4 = await errAdapter.runTurn({ runId: 'r-qwen-3', cwd: dir, prompt: 'Test error' });
+  assert.equal(res4.status, 'failed');
+  assert.equal(res4.executionError?.code, 'error_during_execution');
+  assert.equal(res4.executionError?.message, 'Model backend unavailable');
+});
+
+test('resolveQwenInvocation: resolves Windows npm .cmd wrapper to node script and falls back to ComSpec', async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'relay-v2-qwen-win-'));
+  t.after(() => safeRm(dir));
+
+  const binDir = path.join(dir, 'bin');
+  const pkgDir = path.join(binDir, 'node_modules', 'ade-cli');
+  await mkdir(pkgDir, { recursive: true });
+  const entryJs = path.join(pkgDir, 'cli-entry.js');
+  await writeFile(entryJs, 'console.log("ok");\n', 'utf8');
+
+  const adeCmd = path.join(binDir, 'ade.cmd');
+  await writeFile(
+    adeCmd,
+    '@ECHO off\r\n"%_prog%"  "%dp0%\\node_modules\\ade-cli\\cli-entry.js" %*\r\n',
+    'utf8',
+  );
+
+  const resolvedNpm = await resolveQwenInvocation({
+    executable: 'ade',
+    args: ['-o', 'stream-json'],
+    cwd: dir,
+    env: { PATH: binDir, PATHEXT: '.EXE;.CMD;.BAT' },
+    platform: 'win32',
+    nodeExecPath: 'C:\\node\\node.exe',
+  });
+  assert.equal(resolvedNpm.executable, 'C:\\node\\node.exe');
+  assert.deepEqual(resolvedNpm.args, [entryJs, '-o', 'stream-json']);
+
+  const plainCmd = path.join(binDir, 'plain-ade.cmd');
+  await writeFile(plainCmd, '@ECHO off\r\necho custom wrapper\r\n', 'utf8');
+  const resolvedFallback = await resolveQwenInvocation({
+    executable: 'plain-ade',
+    args: ['-o', 'stream-json'],
+    cwd: dir,
+    env: { PATH: binDir, PATHEXT: '.EXE;.CMD;.BAT', ComSpec: 'C:\\Windows\\System32\\cmd.exe' },
+    platform: 'win32',
+  });
+  assert.equal(resolvedFallback.executable, 'C:\\Windows\\System32\\cmd.exe');
+  assert.deepEqual(resolvedFallback.args.slice(0, 3), ['/d', '/s', '/c']);
+  assert.equal(resolvedFallback.args[3]?.toLowerCase(), plainCmd.toLowerCase());
+  assert.deepEqual(resolvedFallback.args.slice(4), ['-o', 'stream-json']);
+});
+
+test('CLI: --agent ade uses MOONSHOT_RELAY_ADE_BIN and persists agent=ade across run and status', async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'relay-v2-ade-cli-'));
+  t.after(() => safeRm(dir));
+
+  const repo = await createRepo('relay-v2-ade-repo-');
+  t.after(() => safeRm(repo));
+
+  const stateDir = path.join(dir, 'state');
+  const contractDir = path.join(dir, 'contract');
+  await mkdir(contractDir, { recursive: true });
+  await writeFile(path.join(contractDir, 'SOT.md'), '# Objective\nUpdate value.txt\n', 'utf8');
+  await writeFile(path.join(contractDir, 'ExecPlan.md'), '## Slice s1\nUpdate value.txt\n', 'utf8');
+  await writeFile(
+    path.join(contractDir, 'verification-contract.yaml'),
+    'taskId: ade-cli-test\nslices:\n  s1:\n    skipVerification: true\n',
+    'utf8',
+  );
+
+  const mockAde = path.join(dir, 'mock-ade.cjs');
+  await writeFile(mockAde, `
+    const fs = require('node:fs');
+    const args = process.argv.slice(2);
+    const isPlan = args.includes('plan');
+    let stdin = '';
+    process.stdin.setEncoding('utf8');
+    process.stdin.on('data', (c) => { stdin += c; });
+    process.stdin.on('end', () => {
+      const send = (o) => process.stdout.write(JSON.stringify(o) + '\\n');
+      if (isPlan) {
+        send({
+          type: 'result',
+          subtype: 'success',
+          is_error: false,
+          session_id: 'ade-jev-1',
+          result: JSON.stringify({
+            decision: { action: 'approve_completion', summary: 'Ade verified completion' },
+          }),
+        });
+        return;
+      }
+      fs.writeFileSync('value.txt', 'updated-by-ade', 'utf8');
+      send({
+        type: 'result',
+        subtype: 'success',
+        is_error: false,
+        session_id: 'ade-worker-1',
+        result: JSON.stringify({ status: 'ready', summary: 'Ade updated value.txt' }),
+      });
+    });
+  `, 'utf8');
+
+  const out: string[] = [];
+  const err: string[] = [];
+  const res = await runRelayCli(
+    [
+      'run',
+      '--repo', repo,
+      '--contract', contractDir,
+      '--state-dir', stateDir,
+      '--run-id', 'ade-run-1',
+      '--agent', 'ade',
+      '--json',
+    ],
+    {
+      env: { ...process.env, MOONSHOT_RELAY_ADE_BIN: mockAde },
+      emitOutput: (line) => out.push(line),
+      emitError: (line) => err.push(line),
+    },
+  );
+
+  assert.equal(res.exitCode, 0, err.join('\n'));
+  const payload = JSON.parse(out[0] ?? '{}') as { agent?: string; status?: string };
+  assert.equal(payload.agent, 'ade');
+  assert.equal(payload.status, 'completed');
+
+  const statusOut: string[] = [];
+  const statusRes = await runRelayCli(
+    ['status', '--run-id', 'ade-run-1', '--state-dir', stateDir, '--json'],
+    { emitOutput: (line) => statusOut.push(line) },
+  );
+  assert.equal(statusRes.exitCode, 0);
+  const statusPayload = JSON.parse(statusOut[0] ?? '{}') as { agent?: string; status?: string };
+  assert.equal(statusPayload.agent, 'ade');
+  assert.equal(statusPayload.status, 'completed');
 });
