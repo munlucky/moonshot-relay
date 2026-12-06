@@ -60,6 +60,7 @@ const readyOutcome = (req: WorkerTurnRequest, idx = 1): WorkerTurnOutcome => ({
 });
 
 const PASS_CMD = 'node -e "process.exit(0)"';
+const PASS_FINAL_CMD = 'node -e "process.exit(0) // final-gate"';
 
 test('Unified settlement rule: unsettled resume blocks writes & runs read-only Jev inspection, then --confirm-settled preserves & completes', async (t) => {
   const repo = await createRepo('relay-settle-repo-');
@@ -108,6 +109,12 @@ test('Unified settlement rule: unsettled resume blocks writes & runs read-only J
   const jevJudge: JevJudge = {
     async judge(input) {
       jevTriggers.push(input.context.trigger ?? 'none');
+      if (input.context.trigger === 'final_acceptance_review') {
+        return {
+          action: 'approve_completion',
+          summary: 'value.txt and preserved unrecorded-work.txt verified.',
+        };
+      }
       if (input.context.trigger === 'unsettled_resume_inspection') {
         assert.equal(input.context.unsettledInfo?.readOnlyInspectionOnly, true);
         assert.deepEqual(input.context.changedPaths, ['unrecorded-work.txt']);
@@ -153,7 +160,7 @@ test('Unified settlement rule: unsettled resume blocks writes & runs read-only J
   assert.equal(completed.landed, true);
   assert.equal(await readFile(path.join(repo, 'value.txt'), 'utf8'), 'done');
   assert.equal(await readFile(path.join(repo, 'unrecorded-work.txt'), 'utf8'), 'partial-work');
-  assert.deepEqual(jevTriggers, ['unsettled_resume_inspection', 'resumed_with_preserved_unrecorded_changes']);
+  assert.deepEqual(jevTriggers, ['unsettled_resume_inspection', 'resumed_with_preserved_unrecorded_changes', 'final_acceptance_review']);
 });
 
 test('FinalGate crash resume (0 worker calls), final-budget completion, model/effort inheritance, and CLI smoke', async (t) => {
@@ -170,12 +177,15 @@ test('FinalGate crash resume (0 worker calls), final-budget completion, model/ef
     taskId: 'fg-resume',
     objective: 'Complete on final budget and resume finalGate',
     slices: [{ sliceId: 's1', objective: 'Update value.txt', verificationCommands: [PASS_CMD] }],
-    finalGateCommands: [PASS_CMD],
+    finalGateCommands: [PASS_FINAL_CMD],
   });
 
   const realCollector = new ShellFactCollector();
   const noopJudge: JevJudge = {
-    async judge() {
+    async judge(input) {
+      if (input.context.trigger === 'final_acceptance_review') {
+        return { action: 'approve_completion', summary: 'Final gate accepted.' };
+      }
       return { action: 'continue_session', directive: 'Continue' };
     },
   };
@@ -237,7 +247,7 @@ test('FinalGate crash resume (0 worker calls), final-budget completion, model/ef
   assert.ok(fgResumed.snapshot.run.effort === 'high');
 
   // Settled final_gate direct resume (status=running, executionPhase=final_gate, inFlightAttemptId=null)
-  // completes with 0 extra worker/Jev calls even when budget is 1/1!
+  // completes with 0 extra worker calls and 1 final_acceptance_review Jev call!
   let directJevCalls = 0;
   const directRunner = new LoopRunner({
     store,
@@ -249,9 +259,10 @@ test('FinalGate crash resume (0 worker calls), final-budget completion, model/ef
       },
     },
     jevJudge: {
-      async judge() {
+      async judge(input) {
         directJevCalls += 1;
-        return { action: 'continue_session', directive: 'Should not be called' };
+        assert.equal(input.context.trigger, 'final_acceptance_review');
+        return { action: 'approve_completion', summary: 'Direct final gate accepted.' };
       },
     },
   });
@@ -266,7 +277,7 @@ test('FinalGate crash resume (0 worker calls), final-budget completion, model/ef
   assert.equal(directFg.status, 'completed');
   assert.equal(directFg.landed, true);
   assert.equal(resumedWorkerCalls, 0);
-  assert.equal(directJevCalls, 0);
+  assert.equal(directJevCalls, 1);
   assert.equal(await readFile(path.join(repo, 'value.txt'), 'utf8'), 'done');
 
   // CLI help & status smoke
@@ -291,7 +302,7 @@ test('FinalGate unsettled resume (--confirm-settled): Jev continue_session and n
       taskId: `fg-jev-${mode}`,
       objective: 'Verify Jev worker directives execute after unsettled final_gate',
       slices: [{ sliceId: 's1', objective: 'Update value.txt', verificationCommands: [PASS_CMD] }],
-      finalGateCommands: [PASS_CMD],
+      finalGateCommands: [PASS_FINAL_CMD],
     });
 
     const events: string[] = [];
@@ -336,7 +347,11 @@ test('FinalGate unsettled resume (--confirm-settled): Jev continue_session and n
         },
       },
       jevJudge: {
-        async judge() {
+        async judge(input) {
+          if (input.context.trigger === 'final_acceptance_review') {
+            events.push('jev:approve_completion');
+            return { action: 'approve_completion', summary: 'Accepted after recovery.' };
+          }
           events.push(`jev:${mode}`);
           if (mode === 'continue_session') {
             return {
@@ -379,6 +394,7 @@ test('FinalGate unsettled resume (--confirm-settled): Jev continue_session and n
       'worker:2',
       'verify:slice',
       'verify:final_gate',
+      'jev:approve_completion',
     ]);
     assert.ok(
       (workerRequests[1]?.prompt ?? '').includes('interrupted final_gate'),
@@ -407,7 +423,7 @@ test('FinalGate unsettled resume (--confirm-settled) -> Jev ask_user -> resume -
     taskId: 'fg-ask-user-resume',
     objective: 'Verify clarification answer during final_gate executes worker before re-verifying',
     slices: [{ sliceId: 's1', objective: 'Update value.txt', verificationCommands: [PASS_CMD] }],
-    finalGateCommands: [PASS_CMD],
+    finalGateCommands: [PASS_FINAL_CMD],
   });
 
   const events: string[] = [];
@@ -461,8 +477,12 @@ test('FinalGate unsettled resume (--confirm-settled) -> Jev ask_user -> resume -
       },
     },
     jevJudge: {
-      async judge() {
+      async judge(input) {
         jevCalls += 1;
+        if (input.context.trigger === 'final_acceptance_review') {
+          events.push('jev:approve_completion');
+          return { action: 'approve_completion', summary: 'Audit trailer verified.' };
+        }
         events.push(`jev:ask_user:${jevCalls}`);
         return {
           action: 'ask_user',
@@ -512,7 +532,7 @@ test('FinalGate unsettled resume (--confirm-settled) -> Jev ask_user -> resume -
   assert.equal(completed.status, 'completed');
   assert.equal(completed.landed, true);
   assert.equal(completed.workerTurnsExecuted, 1, 'Worker must execute after clarification answer during final_gate');
-  assert.equal(jevCalls, 1, 'No extra Jev call should be added just to forward user answer');
+  assert.equal(jevCalls, 2, '1 ask_user + 1 final_acceptance_review (no extra Jev call to forward user answer)');
   assert.deepEqual(events, [
     'worker:1',
     'verify:slice',
@@ -522,12 +542,13 @@ test('FinalGate unsettled resume (--confirm-settled) -> Jev ask_user -> resume -
     'worker:2',
     'verify:slice',
     'verify:final_gate',
+    'jev:approve_completion',
   ]);
 
   const worker2Prompt = workerRequests[1]?.prompt ?? '';
   assert.ok(worker2Prompt.includes(jevQuestion), 'Worker prompt must include Jev question');
   assert.ok(worker2Prompt.includes(userAnswer), 'Worker prompt must include user answer');
-  assert.ok(worker2Prompt.includes('- Slice: s1 —'), 'Worker prompt must show reactivated slice s1 as active target');
+  assert.ok(worker2Prompt.includes('- Slice: s1'), 'Worker prompt must show reactivated slice s1 as active target');
   assert.ok(worker2Prompt.includes('- Completed Slices: (none)'), 'Reactivated slice s1 must not be listed as completed');
   assert.equal(
     (await readFile(path.join(repo, 'value.txt'), 'utf8')).replace(/\r\n/g, '\n'),
@@ -581,7 +602,10 @@ test('Budget halt resume: resumeRun starts a fresh continuous-loop budget window
         },
       },
       jevJudge: {
-        async judge() {
+        async judge(input) {
+          if (input.context.trigger === 'final_acceptance_review') {
+            return { action: 'approve_completion', summary: 'step-2-done verified.' };
+          }
           return { action: 'continue_session', directive: 'Continue' };
         },
       },
@@ -598,14 +622,33 @@ test('Budget halt resume: resumeRun starts a fresh continuous-loop budget window
     assert.equal(halted.snapshot.run.totalModelCalls, 1);
     assert.equal(halted.snapshot.run.needsJevOnResume, false);
 
-    const resumed = await runner.resumeRun({
+    // Resume with budget 2 so worker (1) + final_acceptance_review Jev (1) complete in one loop
+    const resumedRunnerA = new LoopRunner({
+      store,
+      budget: { maxTotalModelCalls: 2 },
+      adapter: {
+        async runTurn(req) {
+          workerCalls += 1;
+          await writeFile(path.join(req.cwd, 'value.txt'), 'step-2-done');
+          return readyOutcome(req, workerCalls);
+        },
+      },
+      jevJudge: {
+        async judge(input) {
+          assert.equal(input.context.trigger, 'final_acceptance_review');
+          return { action: 'approve_completion', summary: 'step-2-done verified.' };
+        },
+      },
+    });
+
+    const resumed = await resumedRunnerA.resumeRun({
       runId: 'run-budget-worker',
       landToTargetBranch: true,
     });
     assert.equal(resumed.status, 'completed');
     assert.equal(resumed.landed, true);
     assert.equal(resumed.workerTurnsExecuted, 1);
-    assert.equal(resumed.snapshot.run.totalModelCalls, 2);
+    assert.equal(resumed.snapshot.run.totalModelCalls, 3);
     assert.equal(resumed.snapshot.slices[0]?.modelCalls, 2);
     assert.equal((await readFile(path.join(repo, 'value.txt'), 'utf8')).replace(/\r\n/g, '\n'), 'step-2-done');
   }
@@ -697,6 +740,9 @@ test('Budget halt resume: resumeRun starts a fresh continuous-loop budget window
         async judge(req) {
           events.push('jev');
           jevTriggers.push(req.context.trigger ?? 'none');
+          if (req.context.trigger === 'final_acceptance_review') {
+            return { action: 'approve_completion', summary: 'Recovered value.txt verified.' };
+          }
           return {
             action: 'new_session',
             workspace: 'keep',
@@ -712,9 +758,9 @@ test('Budget halt resume: resumeRun starts a fresh continuous-loop budget window
     });
     assert.equal(resumed.status, 'completed');
     assert.equal(resumed.landed, true);
-    assert.deepEqual(events, ['worker:1', 'jev', 'worker:2']);
-    assert.deepEqual(jevTriggers, ['resumed_after_budget_halt']);
-    assert.equal(resumed.snapshot.run.totalModelCalls, 3);
+    assert.deepEqual(events, ['worker:1', 'jev', 'worker:2', 'jev']);
+    assert.deepEqual(jevTriggers, ['resumed_after_budget_halt', 'final_acceptance_review']);
+    assert.equal(resumed.snapshot.run.totalModelCalls, 4);
     assert.equal(resumed.snapshot.slices[0]?.modelCalls, 3);
     assert.equal((await readFile(path.join(repo, 'value.txt'), 'utf8')).replace(/\r\n/g, '\n'), 'recovered-after-jev');
   }

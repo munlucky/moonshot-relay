@@ -22,7 +22,7 @@
 | :--- | :--- | :--- | :--- |
 | **1. 팩트 수집** | `src/core/fact-collector.ts`, `src/workspace/run-worktree.ts`, `src/adapters/codex-adapter.ts` | 실행 결과(`WorkerTurnOutcome`), `turn.error`, 문맥 사용량(`contextTokens`), 독립 작업 경계(`independentBoundary`), 무손실 변경 경로(`git status --porcelain=v1 -z -uall`), 검증 종료코드·출력·타임아웃·프로세스 정착(`processSettled`)·검증 전후 트리 변조 여부를 왜곡 없이 수집·전달 | 실패를 숨기거나 빈 검증을 통과 처리하는 행위, 검증 단계에서 코드를 자동 수정·자동 커밋하는 행위 |
 | **2. 코딩 워커** | `src/contracts/worker-contract.ts`, `src/adapters/codex-adapter.ts` | 전용 Worktree 안에서 코드를 읽고 구현·수정·디버깅한 뒤 행동 신호(`WorkerSignal`)를 반환 | 매 턴 회고록(접근·결정·가정 배열) 강제 제출, 응답 형식 불일치를 이유로 유효한 작업 결과(시도 커밋)를 폐기하는 행위 |
-| **3. Jev 판단 모듈** | `src/core/jev-judge.ts` | 슬라이스 내 연속 진행(`continue`)과 객관 검증 통과 외의 **모든 실패·모호·워커 질문 검토(`question`)·슬라이스 전환·재개 판단**을 전담. 작업 트리를 읽기 전용(`sandbox: 'read-only'`)으로 조사해 행동별 최소 유니온(`JevDecision`)을 반환 | 근거 없는 정적 복원 판단 생성, 불가능한 행동·복원 조합 표현 |
+| **3. Jev 판단 모듈** | `src/core/jev-judge.ts` | 슬라이스 내 연속 진행(`continue`)과 객관 검증 통과 외의 **모든 실패·모호·워커 질문 검토(`question`)·슬라이스 전환·재개 판단·최종 완료 수용 검토(`final_acceptance_review`)** 를 전담. 작업 트리를 읽기 전용(`sandbox: 'read-only'`)으로 조사해 행동별 최소 유니온(`JevDecision`)을 반환 | 근거 없는 정적 복원 판단 생성, 불가능한 행동·복원 조합 표현, `final_acceptance_review` 외 단계에서의 `approve_completion` 반환 |
 | **4. 얇은 결정론적 오케스트레이터** | `src/core/loop-runner.ts`, `src/core/model-gateway.ts`, `src/core/run-context.ts`, `src/storage/run-store.ts`, `src/contracts/policy.ts` | 공통 `RunContext` 조립, 공유 모델 호출 예산 경계 적용, Jev 결정 집행, SQLite 원장 기록, 다음 관측으로 연결 | 오류별 조건문·정규식 분류, 고정 토큰 임계치 강제 전환, 검증 자동 커밋·재검증, 다중 지점 예산 검사 |
 
 ---
@@ -44,9 +44,11 @@
    - 분기마다 예산을 중복 검사하지 않고, **코딩 워커 턴과 Jev 판단 호출(재시도 포함)이 모두 통과하는 단일 모델 호출 실행 경계**에서 예산을 확인한다.
    - 예산 상한은 코드가 집행하고, 문맥 사용량(`contextTokens`)과 독립 작업 경계(`independentBoundary`)는 Jev에 전달하는 관측 정보로 다루며, 세션 유지·전환은 Jev가 선택한다.
    - 이미 완료된 마지막 모델 호출 이후의 결정론적 Host 검증·스쿼시·완료 판정은 모델 호출이 아니므로 예산으로 차단하지 않는다.
-4. **Host 검증 명령의 객관적 실행·소유**
-   - `verification-contract.yaml`은 표준 YAML 파서(`js-yaml`)로 읽으며, 누락·슬라이스 불일치·잘못된 명령·명시적 `skipVerification: true` 없는 빈 검증은 fail-closed로 거부한다.
-   - 슬라이스 및 최종 완료(`finalGate`) 수용 권한은 Host가 실행한 필수 검증 결과에만 있으며, 검증 중 작업 트리가 변조되면 자동 커밋하지 않고 `verification_mutated_worktree` 사실과 변경 경로를 Jev 판단 모듈에 넘긴다.
+4. **Host 검증 명령의 객관적 실행·소유 및 무손실 계약 스냅샷**
+   - 작업 계약에서 기계 판독 대상은 `verification-contract.yaml`(표준 `js-yaml`) 하나로 한정한다. `SOT.md`와 `ExecPlan.md`는 정규식으로 재가공하지 않고 **원문 그대로** SQLite에 스냅샷해 `RunContext`에 전달하며, 저장소별 프로젝트 기준 문서는 `verification-contract.yaml`의 선택 필드 `projectSot`로 동적 경로 참조만 연결한다(하드코딩 파일명 금지).
+   - `verification-contract.yaml`의 누락·잘못된 명령·명시적 `skipVerification: true` 없는 빈 검증은 fail-closed로 거부한다.
+   - 1슬라이스 작업에서 `finalGate` 명령이 방금 통과한 슬라이스 명령과 완전히 동일하면 중복 재실행을 생략한다.
+   - 슬라이스 및 최종 검증(`finalGate`) 명령 실행·트리 무변조 확인 권한은 Host에 있으며, 검증 중 작업 트리가 변조되면 자동 커밋하지 않고 `verification_mutated_worktree` 사실과 변경 경로를 Jev 판단 모듈에 넘긴다. Host 최종 검증이 통과하면 `completed` 확정 직전에 Jev가 읽기 전용 최종 수용 검토(`final_acceptance_review`)로 SOT 충족 여부를 확인한다.
 
 ---
 
@@ -78,6 +80,10 @@ export interface ConditionalNote {
 
 export type JevDecision =
   | {
+      action: 'approve_completion';
+      summary: string;
+    }
+  | {
       action: 'continue_session';
       directive: string;
       note?: ConditionalNote;
@@ -97,13 +103,13 @@ export type JevDecision =
       reason: string;
     };
 ```
-- 선택한 행동에 필요한 정보만 담으며, `ask_user + restore_checkpoint`나 `continue_session + restore_checkpoint` 같은 불필요·모순 조합을 타입 수준에서 배제한다 (`restore_checkpoint`는 새 세션을 여는 `new_session`에서만 선택 가능).
+- 선택한 행동에 필요한 정보만 담으며, `ask_user + restore_checkpoint`나 `continue_session + restore_checkpoint` 같은 불필요·모순 조합을 타입 수준에서 배제한다 (`restore_checkpoint`는 새 세션을 여는 `new_session`에서만 선택 가능). `approve_completion`은 `final_acceptance_review` 단계에서만 허용된다(타 단계 반환 시 fail-closed 거부).
 - 로컬 빌드·설정·포트·포맷 등 Worktree 내부에서 해결 가능한 환경 문제는 별도 호스트 셸 훅을 두지 않고 Jev가 `continue_session` 또는 `new_session`의 `directive`로 워커 샌드박스 안에서 해결하게 한다.
 - Jev 호출이 일시 실패하면 근거 없는 복원 판단을 생성하지 않고 작업 트리를 유지한 채 교체 가능한 `RetryPolicy` 범위(공유 예산 경계 내)에서 재시도하며, 정책 한도 후에도 불능이면 변경 보존 상태로 일시정지(`paused_judge_unavailable`, `resume` 시 재판단부터 재개)한다.
 
 ### 4.3 단일 공통 문맥 (`RunContext`)
 초기 실행, 슬라이스 전환, 접근 전환(피벗), Jev 판단이 각각 프롬프트를 따로 조립해 계약이 누락되는 문제를 구조적으로 차단하기 위해, 모든 모델 입력은 단일 `RunContext` 뷰를 공유한다.
-- **작업 계약**: `Objective`, `Acceptance Criteria`, `Constraints`, `Non-Goals`
+- **작업 계약(무손실 원문)**: `SOT.md` 원문, `ExecPlan.md` 원문, `contractDir`, 동적 `projectSot` 경로 참조(작업 트리에서 최신본 직접 열람), 전체 슬라이스 진행 상태(`done`/`active`/`pending`)
 - **Git 기준점**: `startBaselineSha`, `verifiedCheckpointSha`, 직전 `attemptCommitSha`
 - **최신 관측 사실**: 최근 실행 오류(`turn.error`), 변경 경로, 검증 명령·종료코드·출력·변조 여부, 문맥 사용량(`contextTokens`), 독립 작업 경계(`independentBoundary`)
 - **조건부 실패 메모**: `ConditionalNote` (`approach`, `condition`, `revisitIf` — 영구 금지 대신 조건부 기록)
@@ -132,7 +138,9 @@ export type JevDecision =
           ├─ processSettled=false → halted_unsettled
           ├─ 통과 & 트리 무변경 → verifiedCheckpointSha 갱신
           │     ├─ 남은 슬라이스 있음 → 교체 가능 SessionTransitionPolicy → Jev가 contextTokens·independentBoundary 관측 후 세션 유지/전환 선택
-          │     └─ 남은 슬라이스 없음 → finalGate (중단 재개 시 여기로 직접 복귀) → HEAD^{tree} 일치 스쿼시 & 안전 랜딩
+          │     └─ 남은 슬라이스 없음 → finalGate (1슬라이스 동일 명령 중복 생략) → Jev 최종 수용 검토(`final_acceptance_review`)
+          │           ├─ approve_completion → HEAD^{tree} 일치 스쿼시 & 안전 랜딩
+          │           └─ 보완·질문·차단 → 루프 복귀 또는 일시정지
           └─ 실패·타임아웃·변조 → Jev 판단 모듈
       - 워커 오류·형식 불일치·모호 응답 → Jev 판단 모듈
   → Jev 판단 모듈 (ModelGateway 통과, 읽기 전용 조사, 교체 가능 RetryPolicy)

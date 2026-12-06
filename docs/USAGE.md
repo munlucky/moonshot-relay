@@ -36,7 +36,7 @@
 | Jev | 읽기 전용 조사 후 다음 행동 선택. 기본 구현은 Codex 사용 |
 | 오케스트레이터 | 공통 문맥 전달, Jev 결정 집행, 원장 기록, Host 검증과 완료 처리 |
 
-워커와 Jev 호출은 재시도를 포함해 같은 예산 경계를 통과합니다. 현재 기본 상한은 슬라이스당 12회, 실행당 40회입니다. CLI에 예산 변경 옵션은 없으며, 프로그램에서 `LoopRunner`를 구성할 때 변경할 수 있습니다.
+워커와 Jev 호출은 재시도를 포함해 같은 예산 경계를 통과합니다. 현재 기본 상한은 연속 실행 루프(`run` 또는 `resume`)당 40회이며, 운영자가 명시적으로 `resume`하면 연속 루프 예산 창은 새로 시작하고 SQLite 누적 호출 수는 그대로 보존합니다. CLI에 예산 변경 옵션은 없으며, 프로그램에서 `LoopRunner`를 구성할 때 변경할 수 있습니다.
 
 ## 준비와 빌드
 
@@ -57,21 +57,21 @@ npm run relay -- --help
 
 ## 작업 계약 작성
 
-`--contract`로 지정한 디렉터리에 다음 세 파일을 둡니다. 이 작업별 `SOT.md`는 하네스의 설계 원칙을 담은 `docs/SOT.md`와 별개입니다. 현재 파서가 인식하는 아래 영문 제목과 키를 사용하고, 본문은 한국어로 작성할 수 있습니다.
+`--contract`로 지정한 디렉터리에 다음 세 파일을 둡니다. 이 작업별 `SOT.md`는 하네스의 설계 원칙을 담은 `docs/SOT.md`와 별개입니다. `SOT.md`와 `ExecPlan.md`는 정규식으로 파싱하지 않고 **원문 그대로** SQLite에 스냅샷해 워커와 Jev에 전달하므로, 한국어·영문 자유 형식으로 작성할 수 있습니다. 기계 판독은 `verification-contract.yaml` 하나만 담당합니다.
 
 **SOT.md**
 
 ```markdown
-## Objective
+## 목표
 greeting.txt에 hello를 기록한다.
 
-## Acceptance Criteria
+## 수용 기준
 - greeting.txt의 내용을 trim한 값이 hello다.
 
-## Constraints
+## 제약
 - 외부 패키지를 추가하지 않는다.
 
-## Non-Goals
+## 비목표
 - 사용자 인터페이스는 만들지 않는다.
 ```
 
@@ -79,25 +79,28 @@ greeting.txt에 hello를 기록한다.
 
 ```markdown
 ## Slice 1: greeting — 인사 파일 작성
-- objective: greeting.txt를 생성한다.
-- targetPaths: greeting.txt
-- independentBoundary: false
+- greeting.txt를 생성하고 내용을 검증한다.
 ```
 
 **verification-contract.yaml**
 
 ```yaml
 taskId: greeting-example
+# 대상 저장소에 프로젝트 기준 문서가 있을 때 동적으로 경로 참조 (선택, 문자열 또는 배열)
+# projectSot:
+#   - docs/SPEC.md
+# 필요 시 계약 디렉터리 내 작업 문서 파일명도 재정의 가능 (기본값: SOT.md, ExecPlan.md)
+# sotFile: SOT.md
+# execPlanFile: ExecPlan.md
 slices:
   greeting:
     commands:
       - node -e "if(require('fs').readFileSync('greeting.txt','utf8').trim()!=='hello')process.exit(1)"
-finalGate:
-  commands:
-    - node -e "if(require('fs').readFileSync('greeting.txt','utf8').trim()!=='hello')process.exit(1)"
+# 1슬라이스 작업이면 finalGate를 생략할 수 있으며, 동일 명령을 넣어도 중복 실행하지 않습니다.
+# 다중 슬라이스 통합 검증이 필요할 때만 finalGate를 명시합니다.
 ```
 
-검증 명령은 실행 Worktree에서 동작합니다. 슬라이스 ID는 두 계약 파일에서 일치해야 합니다. 빈 검증 목록을 사용하려면 해당 항목에 `skipVerification: true`를 명시합니다. 현재 로더는 `finalGate` 자체가 없으면 최종 검증을 생략하므로, 최종 검증이 필요한 작업은 위처럼 명시합니다.
+검증 명령은 실행 Worktree에서 동작합니다. 슬라이스 순서와 ID는 `verification-contract.yaml`의 `slices` 키 순서를 따릅니다. 조사·문서화·실기기 확인처럼 객관 셸 검증이 없는 슬라이스는 억지 스크립트나 `git diff --check` 단독으로 채우지 말고 `skipVerification: true`를 명시합니다. Host 검증이 통과하면 최종 `completed` 확정 직전에 Jev가 읽기 전용 최종 수용 검토(`final_acceptance_review`)로 `SOT.md` 및 `projectSot` 충족 여부를 확인합니다.
 
 ## 실행과 상태 확인
 
@@ -128,7 +131,7 @@ npm run relay -- status --run-id greeting-001 --state-dir C:/dev/relay-v2-state
 | `paused_blocked` | 재개 요청 시 차단 사유와 현재 상태를 Jev가 다시 판단 |
 | `paused_judge_unavailable` | 재개 시 보존된 상태로 Jev 판단부터 다시 시도 |
 | `halted_unsettled` | 종료 미확인 상태. 일반 재개는 읽기 전용 Jev 조사만 수행. 이전 실행의 종료를 확인한 후 `--confirm-settled` 사용 |
-| `halted_budget` | 모델 호출 예산 소진. 단순 재개로 예산이 초기화되지 않음 |
+| `halted_budget` | 연속 실행 루프의 모델 호출 예산 소진. 운영자 확인 후 `resume` 시 새 루프 예산 창으로 재개(누적 호출 수 보존) |
 | `completed` | `finalCommitSha`와 `landed` 확인. 필요하면 `resume --land`로 반영 요청 |
 
 ```powershell

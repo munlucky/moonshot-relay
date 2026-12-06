@@ -99,6 +99,7 @@ test('E2E 1: Jev owns slice transition using contextTokens & independentBoundary
     '    commands:',
     '      - node -e "import(\'./src/add.mjs\').then(m => { if (m.add(2,3) !== 5) process.exit(1); })"',
     '  slice-mul:',
+    '    independentBoundary: true',
     '    commands:',
     '      - node -e "import(\'./src/mul.mjs\').then(m => { if (m.mul(3,4) !== 12) process.exit(1); })"',
     'finalGate:',
@@ -127,6 +128,12 @@ test('E2E 1: Jev owns slice transition using contextTokens & independentBoundary
   const jevJudge: JevJudge = {
     async judge(input) {
       seenJevInputs.push(input);
+      if (input.context.trigger === 'final_acceptance_review') {
+        return {
+          action: 'approve_completion',
+          summary: 'add and mul both satisfy SOT acceptance criteria.',
+        };
+      }
       assert.equal(input.context.trigger, 'slice_transition');
       assert.equal(input.context.contextTokens, 12_000);
       assert.equal(input.context.independentBoundary, true);
@@ -151,7 +158,8 @@ test('E2E 1: Jev owns slice transition using contextTokens & independentBoundary
 
   assert.equal(result.status, 'completed');
   assert.equal(result.landed, true);
-  assert.equal(seenJevInputs.length, 1);
+  assert.equal(seenJevInputs.length, 2);
+  assert.equal(seenJevInputs[1]?.context.trigger, 'final_acceptance_review');
   assert.equal(seenWorkerReqs.length, 2);
   assert.equal(seenWorkerReqs[1]?.resumeThreadId, null, 'Jev selected new_session');
   assert.ok(
@@ -163,8 +171,8 @@ test('E2E 1: Jev owns slice transition using contextTokens & independentBoundary
     'Second slice prompt first line should show active slice',
   );
   assert.deepEqual(archivedThreads, ['thread-1', 'thread-2'], 'Replaced and completed worker threads must be archived');
-  // 2 worker turns + 1 Jev slice transition = 3 shared model calls
-  assert.equal(result.snapshot.run.totalModelCalls, 3);
+  // 2 worker turns + 1 Jev slice transition + 1 Jev final acceptance review = 4 shared model calls
+  assert.equal(result.snapshot.run.totalModelCalls, 4);
   assert.equal(existsSync(path.join(repoRoot, 'src', 'add.mjs')), true);
   assert.equal(existsSync(path.join(repoRoot, 'src', 'mul.mjs')), true);
 });
@@ -212,6 +220,9 @@ test('E2E 2: Worker question is triaged by Jev first (self-resolved via continue
   const jevJudge: JevJudge = {
     async judge(input) {
       jevCall += 1;
+      if (input.context.trigger === 'final_acceptance_review') {
+        return { action: 'approve_completion', summary: 'greeting.txt verified.' };
+      }
       assert.equal(input.context.trigger, 'worker_question');
       if (jevCall === 1) {
         // Resolved directly from contract without pausing!
@@ -296,6 +307,9 @@ test('E2E 4: pause_blocked resume routes through Jev with block reason (continue
     async judge(input) {
       jevCalls += 1;
       seenJevContexts.push({ trigger: input.context.trigger, directive: input.context.directive });
+      if (input.context.trigger === 'final_acceptance_review') {
+        return { action: 'approve_completion', summary: 'ready.txt verified.' };
+      }
       if (jevCalls === 1) {
         return { action: 'pause_blocked', reason: 'Upstream API 503 outage' };
       }
@@ -333,15 +347,16 @@ test('E2E 4: pause_blocked resume routes through Jev with block reason (continue
   const resumed = await runner.resumeRun({ runId: 'e2e-blocked' });
   assert.equal(resumed.status, 'completed');
   assert.equal(resumed.workerTurnsExecuted, 1);
-  assert.equal(jevCalls, 3);
+  assert.equal(jevCalls, 4);
   assert.equal(seenJevContexts[2]?.trigger, 'resumed_from_blocked');
+  assert.equal(seenJevContexts[3]?.trigger, 'final_acceptance_review');
   assert.ok(seenJevContexts[2]?.directive.includes('Upstream API still returning 503'));
   assert.ok(
     (workerPrompts[1] ?? '').includes('Upstream API recovered; write ready.txt now.'),
     'Worker must receive Jev new directive after blocked resume',
   );
-  // Shared ModelGateway budget: 2 worker turns + 3 Jev calls = 5
-  assert.equal(resumed.snapshot.run.totalModelCalls, 5);
+  // Shared ModelGateway budget: 2 worker turns + 4 Jev calls = 6
+  assert.equal(resumed.snapshot.run.totalModelCalls, 6);
 });
 
 test('E2E 3: Malformed worker signal, restore_checkpoint after read-only inspection, verification_mutated_worktree, and Jev retry/unavailable pause', async (t) => {
@@ -380,6 +395,9 @@ test('E2E 3: Malformed worker signal, restore_checkpoint after read-only inspect
     },
     jevJudge: {
       async judge(input) {
+        if (input.context.trigger === 'final_acceptance_review') {
+          return { action: 'approve_completion', summary: 'value.txt finalized.' };
+        }
         if (input.context.trigger === 'verification_mutated_worktree') {
           sawMutatedTrigger = true;
           assert.deepEqual(input.context.mutatedPaths, ['value.txt']);
@@ -437,6 +455,9 @@ test('E2E 3: Malformed worker signal, restore_checkpoint after read-only inspect
       if (judgeShouldFail) {
         throw new Error('transient_judge_503');
       }
+      if (input.context.trigger === 'final_acceptance_review') {
+        return { action: 'approve_completion', summary: 'ok.txt verified.' };
+      }
       sawScratchBeforeRestore = existsSync(path.join(input.worktreePath, 'scratch.tmp'));
       return {
         action: 'new_session',
@@ -480,5 +501,117 @@ test('E2E 3: Malformed worker signal, restore_checkpoint after read-only inspect
   assert.equal(
     git(resumed.snapshot.run.worktreePath, ['show', `${firstAttemptSha}:scratch.tmp`]),
     'failed-untracked',
+  );
+});
+
+test('E2E 5: 1-slice duplicate finalGate is deduplicated, and final_acceptance_review can reject, pause on judge error, and approve on resume', async (t) => {
+  const repoRoot = await createTempRepo('relay-e2e-5-repo-');
+  const stateDir = await mkdtemp(path.join(os.tmpdir(), 'relay-e2e-5-state-'));
+  const store = new RunStore(path.join(stateDir, 'relay.sqlite'));
+  t.after(async () => {
+    store.close();
+    await safeRm(stateDir);
+    await safeRm(repoRoot);
+  });
+
+  const checkCmd = 'node -e "process.exit(0)"';
+  const contract = normalizeTaskContract({
+    taskId: 'acceptance-and-dedupe',
+    objective: 'Ensure report.md contains required section',
+    slices: [
+      {
+        sliceId: 's1',
+        objective: 'Write report.md',
+        verificationCommands: [checkCmd],
+      },
+    ],
+    finalGateCommands: [checkCmd],
+  });
+
+  const verifyPhases: string[] = [];
+  let workerTurns = 0;
+  let acceptanceCalls = 0;
+
+  const runner = new LoopRunner({
+    store,
+    adapter: {
+      async runTurn(req) {
+        workerTurns += 1;
+        if (workerTurns === 1) {
+          await writeFile(path.join(req.cwd, 'report.md'), 'incomplete draft\n');
+        } else {
+          await writeFile(path.join(req.cwd, 'report.md'), 'complete draft with required SOT section\n');
+        }
+        return makeOutcome(req, workerTurns);
+      },
+    },
+    factCollector: {
+      async runChecks(input) {
+        verifyPhases.push(input.phase);
+        return {
+          phase: input.phase,
+          allPassed: true,
+          allSettled: true,
+          checks: input.specs.map((spec) => ({
+            command: spec.command,
+            exitCode: 0,
+            timedOut: false,
+            processSettled: true,
+            durationMs: 1,
+            stdoutExcerpt: '',
+            stderrExcerpt: '',
+            passed: true,
+          })),
+        };
+      },
+    },
+    jevJudge: {
+      async judge(input) {
+        assert.equal(input.context.trigger, 'final_acceptance_review');
+        acceptanceCalls += 1;
+        if (acceptanceCalls === 1) {
+          // Shell command passed, but Jev catches missing SOT acceptance criteria!
+          return {
+            action: 'continue_session',
+            directive: 'Add the required SOT section to report.md.',
+          };
+        }
+        if (acceptanceCalls === 2) {
+          // Simulate transient outage during final acceptance review
+          throw new Error('judge_temp_503');
+        }
+        return {
+          action: 'approve_completion',
+          summary: 'report.md now satisfies all SOT acceptance criteria.',
+        };
+      },
+    },
+  });
+
+  const paused = await runner.startRun({
+    runId: 'e2e-acceptance',
+    repoRoot,
+    contract,
+    worktreesRoot: path.join(stateDir, 'wt'),
+  });
+  assert.equal(paused.status, 'paused_judge_unavailable');
+  assert.equal(paused.snapshot.run.executionPhase, 'final_gate');
+  assert.equal(workerTurns, 2);
+  // 1-slice identical finalGate command was NOT executed twice back-to-back!
+  assert.deepEqual(verifyPhases, ['slice', 'slice']);
+
+  // Resume re-enters final_acceptance_review directly (0 extra worker turns, 0 extra shell runs) and completes!
+  const completed = await runner.resumeRun({
+    runId: 'e2e-acceptance',
+    landToTargetBranch: true,
+  });
+  assert.equal(completed.status, 'completed');
+  assert.equal(completed.landed, true);
+  assert.equal(completed.workerTurnsExecuted, 0);
+  assert.equal(acceptanceCalls, 3);
+  assert.deepEqual(verifyPhases, ['slice', 'slice']);
+  assert.equal(
+    (await readFile(path.join(repoRoot, 'report.md'), 'utf8')).trim(),
+    'complete draft with required SOT section',
   );
 });

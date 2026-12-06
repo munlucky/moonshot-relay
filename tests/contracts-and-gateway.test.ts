@@ -26,25 +26,38 @@ const safeRm = async (dir: string): Promise<void> => {
   }
 };
 
-test('TaskContract: js-yaml preserves colons in commands and fails closed on missing/mismatched/empty checks', async (t) => {
+test('TaskContract: js-yaml preserves colons, raw SOT/ExecPlan passthrough, projectSot, and fail-closed checks', async (t) => {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'relay-v2-contract-'));
   t.after(() => safeRm(dir));
 
-  await writeFile(path.join(dir, 'SOT.md'), [
-    '## Objective',
+  const rawSot = [
+    '## Continuation from prior run',
+    'Keep existing patch rules intact.',
+    '## 목표',
     'Ship feature cleanly',
     '## Acceptance Criteria',
     '- AC_SENTINEL',
     '## Constraints',
     '- CONSTRAINT_SENTINEL',
     '## Non-Goals',
-    '- NONGOAL_SENTINEL',
-  ].join('\n'));
-  await writeFile(path.join(dir, 'ExecPlan.md'), '## Slice 1: s1 — Feature\n- objective: build\n');
+    'Paragraph non-goal without bullets must not be dropped.',
+  ].join('\n');
+  const rawExecPlan = [
+    '## Slice 1: s1 — Feature',
+    '- Step 1: inspect',
+    '- Step 2: implement and verify',
+  ].join('\n');
+
+  await writeFile(path.join(dir, 'SOT.md'), rawSot);
+  await writeFile(path.join(dir, 'ExecPlan.md'), rawExecPlan);
 
   await assert.rejects(() => loadTaskContractFromDir(dir), /verification_contract_missing/);
 
   await writeFile(path.join(dir, 'verification-contract.yaml'), [
+    'taskId: raw-passthrough',
+    'projectSot:',
+    '  - docs/SPEC.md',
+    '  - docs/ADR-001.md',
     'slices:',
     '  s1:',
     '    commands:',
@@ -56,14 +69,49 @@ test('TaskContract: js-yaml preserves colons in commands and fails closed on mis
   const contract = await loadTaskContractFromDir(dir);
   assert.equal(contract.slices[0]?.verificationCommands[0]?.command, 'npm run test:unit');
   assert.equal(contract.finalGateCommands[0]?.command, 'npm run test:integration');
+  assert.equal(contract.sotMarkdown, rawSot);
+  assert.equal(contract.execPlanMarkdown, rawExecPlan);
+  assert.equal(contract.contractDir, path.resolve(dir));
+  assert.deepEqual(contract.projectSotPaths, ['docs/SPEC.md', 'docs/ADR-001.md']);
 
+  const rendered = renderRunContext({
+    target: 'worker',
+    contract,
+    activeSlice: contract.slices[0]!,
+    completedSliceIds: [],
+    startBaselineSha: 'aaa',
+    verifiedCheckpointSha: null,
+    conditionalNotes: [],
+    directive: 'Work on s1',
+  });
+  for (const needle of [
+    '## Continuation from prior run',
+    'Paragraph non-goal without bullets must not be dropped.',
+    '- Step 2: implement and verify',
+    'docs/SPEC.md',
+    'docs/ADR-001.md',
+    `Contract Directory: ${path.resolve(dir)}`,
+    'Slice Roadmap: [active] s1',
+  ]) {
+    assert.ok(rendered.includes(needle), `Expected RunContext to include: ${needle}`);
+  }
+
+  // Custom sotFile / execPlanFile overrides work without hardcoding filenames
+  await writeFile(path.join(dir, 'CUSTOM-SOT.md'), 'Custom SOT content');
+  await writeFile(path.join(dir, 'CUSTOM-PLAN.md'), 'Custom plan content');
   await writeFile(path.join(dir, 'verification-contract.yaml'), [
+    'sotFile: CUSTOM-SOT.md',
+    'execPlanFile: CUSTOM-PLAN.md',
+    'projectSot: docs/ARCH.md',
     'slices:',
-    '  wrong-id:',
+    '  s1:',
     '    commands:',
     '      - npm test',
   ].join('\n'));
-  await assert.rejects(() => loadTaskContractFromDir(dir), /verification_contract_unknown_slice:wrong-id/);
+  const custom = await loadTaskContractFromDir(dir);
+  assert.equal(custom.sotMarkdown, 'Custom SOT content');
+  assert.equal(custom.execPlanMarkdown, 'Custom plan content');
+  assert.deepEqual(custom.projectSotPaths, ['docs/ARCH.md']);
 
   await writeFile(path.join(dir, 'verification-contract.yaml'), [
     'slices:',
@@ -116,6 +164,17 @@ test('WorkerSignal & JevDecision: action-minimal parsing rejects impossible comb
 
   const paused = parseJevDecision(JSON.stringify({ action: 'pause_blocked', reason: 'Quota exhausted' }));
   assert.deepEqual(paused, { action: 'pause_blocked', reason: 'Quota exhausted' });
+
+  // approve_completion is ONLY allowed during final_acceptance_review
+  assert.throws(
+    () => parseJevDecision(JSON.stringify({ decision: { action: 'approve_completion', summary: 'All done' } })),
+    /jev_decision_approve_completion_not_allowed/,
+  );
+  const approved = parseJevDecision(
+    JSON.stringify({ decision: { action: 'approve_completion', summary: 'All SOT criteria verified' } }),
+    { allowApproveCompletion: true },
+  );
+  assert.deepEqual(approved, { action: 'approve_completion', summary: 'All SOT criteria verified' });
 
   // Impossible combinations MUST be rejected
   assert.throws(

@@ -104,6 +104,14 @@ const nextSliceAfter = (contract: TaskContract, sliceId: string): SliceDefinitio
   return contract.slices[index + 1] ?? null;
 };
 
+const specsEqual = (
+  a: readonly { command: string; timeoutMs: number }[],
+  b: readonly { command: string; timeoutMs: number }[],
+): boolean => (
+  a.length === b.length
+  && a.every((spec, idx) => spec.command === b[idx]?.command && spec.timeoutMs === b[idx]?.timeoutMs)
+);
+
 const toCheckSummaries = (
   checks: readonly {
     command: string;
@@ -424,13 +432,16 @@ export class LoopRunner {
         haltReason: null,
         needsJevOnResume: false,
       });
+      const isFinalAcceptanceResume = run.executionPhase === 'final_gate';
       pendingJev = {
-        trigger: isBlockedResume
-          ? 'resumed_from_blocked'
-          : isBudgetJevResume
-            ? 'resumed_after_budget_halt'
-            : 'resumed_judge_retry',
-        slice: activeSlice,
+        trigger: isFinalAcceptanceResume
+          ? 'final_acceptance_review'
+          : isBlockedResume
+            ? 'resumed_from_blocked'
+            : isBudgetJevResume
+              ? 'resumed_after_budget_halt'
+              : 'resumed_judge_retry',
+        slice: isFinalAcceptanceResume ? null : activeSlice,
         attemptId: lastAttempt?.attemptId ?? null,
         attemptCommitSha: lastAttempt?.facts.attemptCommitSha ?? worktree.getHeadSha(),
         changedPaths: lastAttempt?.facts.changedPaths ?? [],
@@ -440,11 +451,13 @@ export class LoopRunner {
         workerSignal: lastAttempt?.signals.workerSignal ?? null,
         rawWorkerMessage: lastAttempt?.signals.rawMessage ?? null,
         contextTokens: lastAttempt?.facts.usage?.contextTokens ?? null,
-        directive: isBlockedResume
-          ? `Run was previously paused with block reason: "${previousBlockReason}". Operator requested resume. Inspect the preserved worktree and current state, and choose the next action.`
-          : isBudgetJevResume
-            ? 'Run previously halted on continuous-loop budget before Jev judgment. Operator requested resume. Inspect the preserved state and choose the next action.'
-            : 'Jev judgment previously failed. Operator requested resume. Inspect the preserved state and choose the next action.',
+        directive: isFinalAcceptanceResume
+          ? 'Resuming final acceptance review. Inspect the worktree read-only against the Task SOT (acceptance criteria, constraints, non-goals) and any Project Reference Docs. Return approve_completion if satisfied, or continue_session / new_session / ask_user / pause_blocked if gaps remain.'
+          : isBlockedResume
+            ? `Run was previously paused with block reason: "${previousBlockReason}". Operator requested resume. Inspect the preserved worktree and current state, and choose the next action.`
+            : isBudgetJevResume
+              ? 'Run previously halted on continuous-loop budget before Jev judgment. Operator requested resume. Inspect the preserved state and choose the next action.'
+              : 'Jev judgment previously failed. Operator requested resume. Inspect the preserved state and choose the next action.',
       };
     } else {
       this.store.updateRunState({
@@ -490,6 +503,7 @@ export class LoopRunner {
           runId: input.runId,
           worktree: input.worktree,
           request: req,
+          landToTargetBranch: input.landToTargetBranch,
           model: input.model ?? null,
           effort: input.effort ?? null,
           ...(input.signal ? { signal: input.signal } : {}),
@@ -510,15 +524,14 @@ export class LoopRunner {
         const finalSlice = run.contract.slices[run.contract.slices.length - 1]!;
         const fgOutcome = await this.runFinalGate({
           runId: input.runId,
+          snapshot,
           worktree: input.worktree,
           contract: run.contract,
           lastAttemptId: lastAttempt?.attemptId ?? `${input.runId}-final-gate`,
           lastAttemptCommitSha: lastAttempt?.facts.attemptCommitSha ?? input.worktree.getHeadSha(),
           finalSlice,
-          landToTargetBranch: input.landToTargetBranch,
-          targetBranch: run.targetBranch,
         });
-        if (fgOutcome.kind === 'completed' || fgOutcome.kind === 'halted') {
+        if (fgOutcome.kind === 'halted') {
           return this.buildResult(input.runId, workerTurnsExecuted, lastJevDecision);
         }
         pendingJev = fgOutcome.pendingJev;
@@ -890,80 +903,102 @@ export class LoopRunner {
 
   private async runFinalGate(input: {
     runId: string;
+    snapshot: RunSnapshot;
     worktree: RunWorktreeHandle;
     contract: TaskContract;
     lastAttemptId: string;
     lastAttemptCommitSha: string;
     finalSlice: SliceDefinition;
-    landToTargetBranch: boolean;
-    targetBranch: string | null;
   }): Promise<
-    | { kind: 'completed' }
     | { kind: 'halted' }
     | { kind: 'jev'; pendingJev: PendingJevRequest }
   > {
     const specs = input.contract.finalGateSkipVerification ? [] : input.contract.finalGateCommands;
-    const fgVerify = await this.runVerificationChecks({
-      runId: input.runId,
-      sliceId: input.finalSlice.sliceId,
-      attemptId: input.lastAttemptId,
-      phase: 'final_gate',
-      specs,
-      worktree: input.worktree,
-    });
+    let passedChecks: VerificationCheckSummary[] = [];
 
-    if (fgVerify.kind === 'unsettled') {
-      return { kind: 'halted' };
-    }
+    const canReuseSliceChecks = (
+      input.contract.slices.length === 1
+      && !input.contract.finalGateSkipVerification
+      && !input.finalSlice.skipVerification
+      && specs.length > 0
+      && specsEqual(specs, input.finalSlice.verificationCommands)
+      && input.worktree.getStatusChangedPaths().length === 0
+      && input.worktree.getHeadSha() === input.lastAttemptCommitSha
+    );
 
-    if (fgVerify.kind === 'mutated' || fgVerify.kind === 'failed') {
-      this.store.reactivateSliceForFinalGateRecovery(input.runId, input.finalSlice.sliceId);
-      if (fgVerify.kind === 'mutated') {
-        this.store.updateAttemptMutatedPaths(input.lastAttemptId, fgVerify.mutatedPaths);
+    const priorSliceChecks = canReuseSliceChecks
+      ? input.snapshot.verifications.filter(
+        (v) => v.attemptId === input.lastAttemptId && v.phase === 'slice',
+      )
+      : [];
+
+    if (
+      canReuseSliceChecks
+      && priorSliceChecks.length === specs.length
+      && priorSliceChecks.every((c) => c.passed)
+    ) {
+      passedChecks = toCheckSummaries(priorSliceChecks);
+    } else {
+      const fgVerify = await this.runVerificationChecks({
+        runId: input.runId,
+        sliceId: input.finalSlice.sliceId,
+        attemptId: input.lastAttemptId,
+        phase: 'final_gate',
+        specs,
+        worktree: input.worktree,
+      });
+
+      if (fgVerify.kind === 'unsettled') {
+        return { kind: 'halted' };
       }
-      return {
-        kind: 'jev',
-        pendingJev: {
-          trigger: fgVerify.kind === 'mutated' ? 'verification_mutated_worktree' : 'final_gate_verification_failed',
-          slice: input.finalSlice,
-          attemptId: input.lastAttemptId,
-          attemptCommitSha: input.lastAttemptCommitSha,
-          changedPaths: [],
-          mutatedPaths: fgVerify.kind === 'mutated' ? fgVerify.mutatedPaths : [],
-          verificationChecks: fgVerify.checks,
-          executionError: null,
-          workerSignal: null,
-          rawWorkerMessage: null,
-          contextTokens: null,
-          directive: fgVerify.kind === 'mutated'
-            ? 'Final gate verification mutated worktree files. Inspect and direct the worker to finalize the workspace.'
-            : 'Final gate verification failed. Inspect the worktree and verification output, then direct recovery.',
-        },
-      };
+
+      if (fgVerify.kind === 'mutated' || fgVerify.kind === 'failed') {
+        this.store.reactivateSliceForFinalGateRecovery(input.runId, input.finalSlice.sliceId);
+        if (fgVerify.kind === 'mutated') {
+          this.store.updateAttemptMutatedPaths(input.lastAttemptId, fgVerify.mutatedPaths);
+        }
+        return {
+          kind: 'jev',
+          pendingJev: {
+            trigger: fgVerify.kind === 'mutated' ? 'verification_mutated_worktree' : 'final_gate_verification_failed',
+            slice: input.finalSlice,
+            attemptId: input.lastAttemptId,
+            attemptCommitSha: input.lastAttemptCommitSha,
+            changedPaths: [],
+            mutatedPaths: fgVerify.kind === 'mutated' ? fgVerify.mutatedPaths : [],
+            verificationChecks: fgVerify.checks,
+            executionError: null,
+            workerSignal: null,
+            rawWorkerMessage: null,
+            contextTokens: null,
+            directive: fgVerify.kind === 'mutated'
+              ? 'Final gate verification mutated worktree files. Inspect and direct the worker to finalize the workspace.'
+              : 'Final gate verification failed. Inspect the worktree and verification output, then direct recovery.',
+          },
+        };
+      }
+
+      passedChecks = fgVerify.checks;
     }
 
-    const squash = input.worktree.squashCommitsForLanding({
-      commitMessage: `feat(${input.contract.taskId}): ${input.contract.objective}`,
-      landToTargetBranch: input.landToTargetBranch,
-      targetBranch: input.targetBranch,
-    });
-
-    const preCompleteSnapshot = this.store.getRunSnapshot(input.runId);
-    const activeThreadToArchive = preCompleteSnapshot?.run.activeThreadId ?? null;
-
-    this.store.updateRunState({
-      runId: input.runId,
-      status: 'completed',
-      haltReason: null,
-      activeThreadId: null,
-      finalCommitSha: squash.finalCommitSha,
-      landed: squash.landed,
-      landReason: squash.reason ?? null,
-    });
-
-    await this.archiveThreadBestEffort(activeThreadToArchive, input.worktree.worktreePath);
-
-    return { kind: 'completed' };
+    const lastAttempt = input.snapshot.attempts[input.snapshot.attempts.length - 1] ?? null;
+    return {
+      kind: 'jev',
+      pendingJev: {
+        trigger: 'final_acceptance_review',
+        slice: null,
+        attemptId: input.lastAttemptId,
+        attemptCommitSha: input.lastAttemptCommitSha,
+        changedPaths: lastAttempt?.facts.changedPaths ?? [],
+        mutatedPaths: [],
+        verificationChecks: passedChecks,
+        executionError: null,
+        workerSignal: lastAttempt?.signals.workerSignal ?? null,
+        rawWorkerMessage: null,
+        contextTokens: lastAttempt?.facts.usage?.contextTokens ?? null,
+        directive: 'All slices and Host verification checks passed. Inspect the worktree read-only against the Task SOT (acceptance criteria, constraints, non-goals) and any Project Reference Docs. Return approve_completion if satisfied, or continue_session / new_session / ask_user / pause_blocked if gaps remain.',
+      },
+    };
   }
 
   private async invokeJevWithRetry(input: {
@@ -1025,6 +1060,7 @@ export class LoopRunner {
     runId: string;
     worktree: RunWorktreeHandle;
     request: PendingJevRequest;
+    landToTargetBranch: boolean;
     model: string | null;
     effort: string | null;
     signal?: AbortSignal;
@@ -1088,11 +1124,48 @@ export class LoopRunner {
     }
 
     const decision = outcome.decision;
+    if (decision.action === 'approve_completion' && input.request.trigger !== 'final_acceptance_review') {
+      throw new Error('jev_decision_approve_completion_not_allowed');
+    }
+
     this.store.updateRunState({
       runId: input.runId,
       lastJevReport: { trigger: input.request.trigger, decision },
       needsJevOnResume: false,
     });
+
+    if (decision.action === 'approve_completion') {
+      if (input.request.attemptId) {
+        this.store.updateAttemptJevDecision({
+          attemptId: input.request.attemptId,
+          jevDecision: decision as unknown as Record<string, unknown>,
+          restoreAction: 'none',
+          restoredToSha: null,
+        });
+      }
+
+      const squash = input.worktree.squashCommitsForLanding({
+        commitMessage: `feat(${run.contract.taskId}): ${run.contract.objective}`,
+        landToTargetBranch: input.landToTargetBranch,
+        targetBranch: run.targetBranch,
+      });
+
+      const activeThreadToArchive = run.activeThreadId ?? null;
+
+      this.store.updateRunState({
+        runId: input.runId,
+        status: 'completed',
+        haltReason: null,
+        activeThreadId: null,
+        finalCommitSha: squash.finalCommitSha,
+        landed: squash.landed,
+        landReason: squash.reason ?? null,
+      });
+
+      await this.archiveThreadBestEffort(activeThreadToArchive, input.worktree.worktreePath);
+
+      return { continueLoop: false, decision };
+    }
 
     if (decision.action === 'ask_user') {
       if (input.request.attemptId) {

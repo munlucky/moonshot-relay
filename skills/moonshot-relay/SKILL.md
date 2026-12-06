@@ -12,11 +12,16 @@ The `relay` process owns Worktree isolation, Codex worker turns, Host verificati
 
 1. **Confirm target repository and task scope**
    - Identify `--repo <dir>` (default: current workspace root).
+   - Check whether the target repo already has project-level SOT/spec/architecture docs (e.g. `docs/SOT.md`, `docs/PRD.md`, `docs/SPEC.md`, `AGENTS.md`, active plan docs) — do **not** assume a fixed filename or copy them into the task SOT; reference their live repo-relative paths via `projectSot` in `verification-contract.yaml`.
    - If the user already has a contract directory (`SOT.md`, `ExecPlan.md`, `verification-contract.yaml`), use it directly.
    - Otherwise, create a run-scoped contract directory outside tracked repository files (e.g. `~/.moonshot-relay/contracts/<task-id>/`) containing:
-     - `SOT.md`: `## Objective`, `## Acceptance Criteria`, `## Constraints`, `## Non-Goals`
-     - `ExecPlan.md`: `## Slice 1: <slice-id> — <title>` with `- objective:`, `- targetPaths:`, `- independentBoundary:`
-     - `verification-contract.yaml`: `taskId`, `slices.<slice-id>.commands`, and `finalGate.commands` with real executable verification commands
+     - `SOT.md`: Free-form Markdown (Korean or English; passed verbatim to SQLite & `RunContext` with zero regex parsing). Clearly state objective, acceptance criteria, constraints, and non-goals.
+     - `ExecPlan.md`: Free-form Markdown slice roadmap (passed verbatim; list slices matching `verification-contract.yaml` slice IDs).
+     - `verification-contract.yaml`: Sole machine-readable contract:
+       - `taskId`: run/task identifier
+       - `projectSot` *(optional)*: repo-relative path or list of paths to live project SOT/reference docs in the target repo
+       - `slices.<slice-id>`: ordered slices with real executable `commands` (or `skipVerification: true` for investigation/doc/device tasks without meaningful shell tests — Jev's mandatory `final_acceptance_review` will verify SOT criteria read-only before completion)
+       - `finalGate` *(optional)*: include only for multi-slice integration checks; omit for single-slice runs (identical single-slice `finalGate` commands are deduplicated automatically)
 
 2. **Execute via `relay` CLI**
    - Pass `--agent` matching your current host client by default (`codex` in Codex, `claude` in Claude Code, `agy` in Antigravity) unless the user explicitly asks for another agent.
@@ -44,6 +49,6 @@ The `relay` process owns Worktree isolation, Codex worker turns, Host verificati
 
 ## Rules
 - Never mutate `~/.moonshot-relay/relay.sqlite` or worktree internals directly.
-- Never fabricate passing verification commands (e.g. `exit 0` placeholders) when real project checks (`typecheck`, `build`, `test`) exist.
+- Never fabricate passing verification commands (`exit 0` placeholders), bare `git diff --check`-only slices, or throwaway keyword-counting scripts (`verify_report.py`) just to satisfy YAML — use real project checks (`typecheck`, `build`, `test`) for code tasks, or `skipVerification: true` (backed by Jev `final_acceptance_review`) for non-code/investigation tasks.
 - Pass `--land` only when the user wants the verified squashed commit landed onto the target branch.
 - Reference: `~/.moonshot-relay/docs/USAGE.md` and `~/.moonshot-relay/docs/SOT.md`.

@@ -71,13 +71,29 @@ export function renderRunContext(ctx: RunContext): string {
 
   lines.push('## Task Contract');
   lines.push(`- Task ID: ${ctx.contract.taskId}`);
-  lines.push(`- Objective: ${ctx.contract.objective}`);
-  lines.push('### Acceptance Criteria');
-  lines.push(...renderBullets(ctx.contract.acceptanceCriteria));
-  lines.push('### Constraints');
-  lines.push(...renderBullets(ctx.contract.constraints));
-  lines.push('### Non-Goals');
-  lines.push(...renderBullets(ctx.contract.nonGoals));
+  if (ctx.contract.contractDir) {
+    lines.push(`- Contract Directory: ${ctx.contract.contractDir}`);
+  }
+  if (ctx.contract.projectSotPaths && ctx.contract.projectSotPaths.length > 0) {
+    lines.push('### Project Reference Docs (Read Live From Worktree)');
+    lines.push(...renderBullets(ctx.contract.projectSotPaths));
+  }
+  if (ctx.contract.sotMarkdown) {
+    lines.push('### Task SOT');
+    lines.push(ctx.contract.sotMarkdown);
+  } else {
+    lines.push(`- Objective: ${ctx.contract.objective}`);
+    lines.push('### Acceptance Criteria');
+    lines.push(...renderBullets(ctx.contract.acceptanceCriteria));
+    lines.push('### Constraints');
+    lines.push(...renderBullets(ctx.contract.constraints));
+    lines.push('### Non-Goals');
+    lines.push(...renderBullets(ctx.contract.nonGoals));
+  }
+  if (ctx.contract.execPlanMarkdown) {
+    lines.push('### Execution Plan');
+    lines.push(ctx.contract.execPlanMarkdown);
+  }
   lines.push('');
 
   lines.push('## Git & Session State');
@@ -98,9 +114,21 @@ export function renderRunContext(ctx: RunContext): string {
   lines.push('');
 
   lines.push('## Active Target');
+  const completedSet = new Set(ctx.completedSliceIds);
+  const sliceRoadmap = ctx.contract.slices.map((slice) => {
+    if (completedSet.has(slice.sliceId)) return `[done] ${slice.sliceId}`;
+    if (ctx.activeSlice?.sliceId === slice.sliceId) return `[active] ${slice.sliceId}`;
+    return `[pending] ${slice.sliceId}`;
+  });
+  lines.push(`- Slice Roadmap: ${sliceRoadmap.join(' -> ')}`);
   if (ctx.activeSlice) {
-    lines.push(`- Slice: ${ctx.activeSlice.sliceId} — ${ctx.activeSlice.title}`);
-    lines.push(`- Slice Objective: ${ctx.activeSlice.objective}`);
+    const label = ctx.activeSlice.title && ctx.activeSlice.title !== ctx.activeSlice.sliceId
+      ? `${ctx.activeSlice.sliceId} — ${ctx.activeSlice.title}`
+      : ctx.activeSlice.sliceId;
+    lines.push(`- Slice: ${label}`);
+    if (ctx.activeSlice.objective && ctx.activeSlice.objective !== ctx.activeSlice.sliceId) {
+      lines.push(`- Slice Objective: ${ctx.activeSlice.objective}`);
+    }
     if (ctx.activeSlice.targetPaths.length > 0) {
       lines.push(`- Target Paths: ${ctx.activeSlice.targetPaths.join(', ')}`);
     }
@@ -173,6 +201,9 @@ export function renderRunContext(ctx: RunContext): string {
   } else {
     lines.push('## Jev Output Contract');
     lines.push('Inspect the worktree read-only and return JSON `{ "decision": ... }` matching one action variant:');
+    if (ctx.trigger === 'final_acceptance_review') {
+      lines.push('- `{ "action": "approve_completion", "summary": "..." }` (when all SOT acceptance criteria, constraints, and non-goals are satisfied)');
+    }
     lines.push('- `{ "action": "continue_session", "directive": "...", "note": null | { "approach", "condition", "revisitIf" } }`');
     lines.push('- `{ "action": "new_session", "workspace": "keep" | "restore_checkpoint", "directive": "...", "note": null | { "approach", "condition", "revisitIf" } }`');
     lines.push('- `{ "action": "ask_user", "question": "..." }`');

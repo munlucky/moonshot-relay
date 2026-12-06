@@ -27,6 +27,10 @@ export interface TaskContract {
   slices: SliceDefinition[];
   finalGateCommands: VerificationSpec[];
   finalGateSkipVerification: boolean;
+  sotMarkdown?: string;
+  execPlanMarkdown?: string;
+  contractDir?: string;
+  projectSotPaths?: string[];
 }
 
 export interface TaskContractInput {
@@ -47,6 +51,10 @@ export interface TaskContractInput {
   }>;
   finalGateCommands?: Array<string | { command: string; timeoutMs?: number }>;
   finalGateSkipVerification?: boolean;
+  sotMarkdown?: string;
+  execPlanMarkdown?: string;
+  contractDir?: string;
+  projectSotPaths?: string[];
 }
 
 const DEFAULT_CHECK_TIMEOUT_MS = 60_000;
@@ -150,6 +158,11 @@ export function normalizeTaskContract(input: TaskContractInput): TaskContract {
     throw new Error('verification_commands_empty:finalGate');
   }
 
+  const sotMarkdown = input.sotMarkdown?.trim() || undefined;
+  const execPlanMarkdown = input.execPlanMarkdown?.trim() || undefined;
+  const contractDir = input.contractDir?.trim() || undefined;
+  const projectSotPaths = (input.projectSotPaths ?? []).map((item) => item.trim()).filter(Boolean);
+
   return {
     taskId: (input.taskId ?? 'task-v2').trim(),
     objective,
@@ -159,6 +172,10 @@ export function normalizeTaskContract(input: TaskContractInput): TaskContract {
     slices,
     finalGateCommands,
     finalGateSkipVerification,
+    ...(sotMarkdown ? { sotMarkdown } : {}),
+    ...(execPlanMarkdown ? { execPlanMarkdown } : {}),
+    ...(contractDir ? { contractDir } : {}),
+    ...(projectSotPaths.length > 0 ? { projectSotPaths } : {}),
   };
 }
 
@@ -174,100 +191,47 @@ export function parseVerificationContractText(rawText: string): Record<string, u
   return parsed;
 }
 
-const parseMarkdownSections = (markdown: string): Map<string, string[]> => {
-  const sections = new Map<string, string[]>();
-  let current = 'root';
-  sections.set(current, []);
-  for (const line of markdown.split(/\r?\n/)) {
-    const heading = line.match(/^#{1,3}\s+(.+?)\s*$/);
-    if (heading && heading[1]) {
-      current = heading[1].trim().toLowerCase();
-      if (!sections.has(current)) sections.set(current, []);
-      continue;
-    }
-    sections.get(current)!.push(line);
+const normalizePathList = (raw: unknown, fieldLabel: string): string[] => {
+  if (raw === undefined || raw === null) return [];
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed) throw new Error(`verification_contract_invalid_${fieldLabel}`);
+    return [trimmed];
   }
-  return sections;
+  if (!Array.isArray(raw)) {
+    throw new Error(`verification_contract_invalid_${fieldLabel}`);
+  }
+  const paths: string[] = [];
+  for (let idx = 0; idx < raw.length; idx += 1) {
+    const entry = raw[idx];
+    if (typeof entry !== 'string' || !entry.trim()) {
+      throw new Error(`verification_contract_invalid_${fieldLabel}[${idx}]`);
+    }
+    paths.push(entry.trim());
+  }
+  return paths;
 };
 
-const extractBullets = (lines: readonly string[]): string[] => (
-  lines
-    .map((line) => line.trim())
-    .filter((line) => /^(?:[-*]|\d+\.)\s+/.test(line))
-    .map((line) => line.replace(/^(?:[-*]|\d+\.)\s+(?:\[[ xX]\]\s*)?/, '').trim())
-    .filter(Boolean)
-);
-
-const extractParagraph = (lines: readonly string[]): string => (
-  lines
-    .map((line) => line.trim())
-    .filter((line) => line.length > 0 && !line.startsWith('>'))
-    .join(' ')
-    .trim()
-);
-
-const parseExecPlanSlices = (markdown: string): Array<{
-  sliceId: string;
-  title: string;
-  objective: string;
-  targetPaths: string[];
-  independentBoundary: boolean;
-}> => {
-  const slices: Array<{
-    sliceId: string;
-    title: string;
-    objective: string;
-    targetPaths: string[];
-    independentBoundary: boolean;
-  }> = [];
-
-  const blocks = markdown.split(/(?=^##+\s+)/m);
-  for (const block of blocks) {
-    const lines = block.split(/\r?\n/);
-    const header = lines[0]?.match(/^##+\s+(?:Slice\s+\d+:\s*)?([A-Za-z0-9_-]+)\s*(?:[:—-]\s*(.+))?$/i);
-    if (!header || !header[1]) continue;
-
-    const rawId = header[1].trim();
-    if (/^(?:overview|notes|summary|execplan|plan)$/i.test(rawId)) continue;
-
-    const title = (header[2] ?? rawId).trim();
-    const bodyLines = lines.slice(1);
-    let objective = title;
-    let independentBoundary = false;
-    const targetPaths: string[] = [];
-
-    for (const line of bodyLines) {
-      const trimmed = line.trim();
-      const objMatch = trimmed.match(/^(?:[-*]\s*)?objective\s*:\s*(.+)$/i);
-      if (objMatch && objMatch[1]) {
-        objective = objMatch[1].trim();
-        continue;
-      }
-      const boundaryMatch = trimmed.match(/^(?:[-*]\s*)?independentBoundary\s*:\s*(true|false)$/i);
-      if (boundaryMatch && boundaryMatch[1]) {
-        independentBoundary = boundaryMatch[1].toLowerCase() === 'true';
-        continue;
-      }
-      const pathsMatch = trimmed.match(/^(?:[-*]\s*)?(?:targetPaths|paths)\s*:\s*(.+)$/i);
-      if (pathsMatch && pathsMatch[1]) {
-        const rawPaths = pathsMatch[1].replace(/^\[|\]$/g, '').split(',');
-        for (const item of rawPaths) {
-          const cleaned = item.trim().replace(/^['"`]|['"`]$/g, '');
-          if (cleaned) targetPaths.push(cleaned);
-        }
-      }
-    }
-
-    slices.push({
-      sliceId: rawId,
-      title,
-      objective,
-      targetPaths,
-      independentBoundary,
-    });
+const normalizeOptionalFileName = (raw: unknown, defaultName: string, fieldLabel: string): string => {
+  if (raw === undefined || raw === null) return defaultName;
+  if (typeof raw !== 'string' || !raw.trim()) {
+    throw new Error(`verification_contract_invalid_${fieldLabel}`);
   }
+  return raw.trim();
+};
 
-  return slices;
+const extractOneLineSummary = (markdown: string, fallback: string): string => {
+  const lines = markdown.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  for (const line of lines) {
+    if (line.startsWith('#') || line.startsWith('>') || /^[-*_]{3,}$/.test(line)) continue;
+    const cleaned = line.replace(/^(?:[-*]|\d+\.)\s+(?:\[[ xX]\]\s*)?/, '').trim();
+    if (cleaned) return cleaned;
+  }
+  for (const line of lines) {
+    const heading = line.match(/^#{1,6}\s+(.+)$/);
+    if (heading?.[1]?.trim()) return heading[1].trim();
+  }
+  return fallback;
 };
 
 const readOptionalFile = async (filePath: string): Promise<string | null> => {
@@ -282,75 +246,85 @@ const readOptionalFile = async (filePath: string): Promise<string | null> => {
 };
 
 export async function loadTaskContractFromDir(contractDir: string): Promise<TaskContract> {
-  const sotText = await readFile(path.join(contractDir, 'SOT.md'), 'utf8');
-  const execPlanText = await readFile(path.join(contractDir, 'ExecPlan.md'), 'utf8');
+  const resolvedContractDir = path.resolve(contractDir);
   const verificationText = (
-    await readOptionalFile(path.join(contractDir, 'verification-contract.yaml'))
-    ?? await readOptionalFile(path.join(contractDir, 'verification-contract.json'))
+    await readOptionalFile(path.join(resolvedContractDir, 'verification-contract.yaml'))
+    ?? await readOptionalFile(path.join(resolvedContractDir, 'verification-contract.json'))
   );
 
   if (verificationText === null) {
     throw new Error('verification_contract_missing');
   }
 
-  const sotSections = parseMarkdownSections(sotText);
-  const objective = extractParagraph(
-    sotSections.get('objective')
-    ?? sotSections.get('goal')
-    ?? sotSections.get('root')
-    ?? [],
-  );
-  const acceptanceCriteria = extractBullets(
-    sotSections.get('acceptance')
-    ?? sotSections.get('acceptance criteria')
-    ?? [],
-  );
-  const constraints = extractBullets(sotSections.get('constraints') ?? []);
-  const nonGoals = extractBullets(
-    sotSections.get('non-goals')
-    ?? sotSections.get('nongoals')
-    ?? [],
-  );
-
   const parsedVerification = parseVerificationContractText(verificationText);
   if (!isRecord(parsedVerification.slices)) {
     throw new Error('verification_contract_slices_required');
   }
   const slicesConfig = parsedVerification.slices;
-
-  const parsedSlices = parseExecPlanSlices(execPlanText);
-  const execSliceIds = new Set(parsedSlices.map((s) => s.sliceId));
-
-  for (const configSliceId of Object.keys(slicesConfig)) {
-    if (!execSliceIds.has(configSliceId)) {
-      throw new Error(`verification_contract_unknown_slice:${configSliceId}`);
-    }
+  const sliceIds = Object.keys(slicesConfig);
+  if (sliceIds.length === 0) {
+    throw new Error('task_contract_slices_required');
   }
 
-  const slices = parsedSlices.map((slice, index) => {
-    if (!(slice.sliceId in slicesConfig)) {
-      throw new Error(`verification_contract_missing_slice:${slice.sliceId}`);
-    }
-    const sliceEntry = slicesConfig[slice.sliceId];
+  const sotFile = normalizeOptionalFileName(parsedVerification.sotFile, 'SOT.md', 'sotFile');
+  const execPlanFile = normalizeOptionalFileName(parsedVerification.execPlanFile, 'ExecPlan.md', 'execPlanFile');
+  const projectSotPaths = normalizePathList(
+    parsedVerification.projectSot ?? parsedVerification.projectSotPaths,
+    'projectSot',
+  );
+
+  const sotMarkdown = (await readFile(path.join(resolvedContractDir, sotFile), 'utf8')).trim();
+  if (!sotMarkdown) {
+    throw new Error('task_contract_sot_empty');
+  }
+
+  const execPlanMarkdown = (await readFile(path.join(resolvedContractDir, execPlanFile), 'utf8')).trim();
+  if (!execPlanMarkdown) {
+    throw new Error('task_contract_exec_plan_empty');
+  }
+
+  const taskId = typeof parsedVerification.taskId === 'string' && parsedVerification.taskId.trim()
+    ? parsedVerification.taskId.trim()
+    : path.basename(resolvedContractDir);
+
+  const slices = sliceIds.map((sliceId, index) => {
+    const sliceEntry = slicesConfig[sliceId];
     let rawCommands: unknown;
     let skipVerification = false;
+    let independentBoundary = false;
+    let title = sliceId;
+    let objective = sliceId;
+    let targetPaths: string[] = [];
+
     if (Array.isArray(sliceEntry)) {
       rawCommands = sliceEntry;
     } else if (isRecord(sliceEntry)) {
       skipVerification = sliceEntry.skipVerification === true;
+      independentBoundary = sliceEntry.independentBoundary === true;
+      if (typeof sliceEntry.title === 'string' && sliceEntry.title.trim()) {
+        title = sliceEntry.title.trim();
+      }
+      if (typeof sliceEntry.objective === 'string' && sliceEntry.objective.trim()) {
+        objective = sliceEntry.objective.trim();
+      } else {
+        objective = title;
+      }
+      if (sliceEntry.targetPaths !== undefined) {
+        targetPaths = normalizePathList(sliceEntry.targetPaths, `slices.${sliceId}.targetPaths`);
+      }
       rawCommands = sliceEntry.commands ?? sliceEntry.requiredChecks ?? [];
     } else {
-      throw new Error(`verification_contract_slice_invalid:${slice.sliceId}`);
+      throw new Error(`verification_contract_slice_invalid:${sliceId}`);
     }
 
-    const commands = normalizeVerificationSpecs(rawCommands, `slices.${slice.sliceId}`);
+    const commands = normalizeVerificationSpecs(rawCommands, `slices.${sliceId}`);
     return {
-      sliceId: slice.sliceId,
+      sliceId,
       sequence: index + 1,
-      title: slice.title,
-      objective: slice.objective,
-      targetPaths: slice.targetPaths,
-      independentBoundary: slice.independentBoundary,
+      title,
+      objective,
+      targetPaths,
+      independentBoundary,
       skipVerification,
       verificationCommands: commands,
     };
@@ -374,18 +348,15 @@ export async function loadTaskContractFromDir(contractDir: string): Promise<Task
     finalGateSkipVerification = true;
   }
 
-  const taskId = typeof parsedVerification.taskId === 'string' && parsedVerification.taskId.trim()
-    ? parsedVerification.taskId.trim()
-    : path.basename(path.resolve(contractDir));
-
   return normalizeTaskContract({
     taskId,
-    objective,
-    acceptanceCriteria,
-    constraints,
-    nonGoals,
+    objective: extractOneLineSummary(sotMarkdown, taskId),
     slices,
     ...(finalGateCommands !== undefined ? { finalGateCommands } : {}),
     finalGateSkipVerification,
+    sotMarkdown,
+    execPlanMarkdown,
+    contractDir: resolvedContractDir,
+    projectSotPaths,
   });
 }
