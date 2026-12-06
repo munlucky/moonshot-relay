@@ -369,7 +369,7 @@ export async function createRunWorktree({
   const worktreesCanonical = canonicalDir(resolvedWorktreesRoot);
   const currentBranch = resolveCurrentBranchName(resolvedRepoRoot);
   const isInsideWorktreesRoot = repoCanonical === worktreesCanonical
-    || repoCanonical.startsWith(`${worktreesCanonical}${path.sep}`);
+    || repoCanonical.startsWith(`${worktreesCanonical}/`);
   if (isInsideWorktreesRoot || (currentBranch !== null && currentBranch.startsWith('relay/run/'))) {
     throw new Error(
       `nested_relay_worktree_forbidden: "${resolvedRepoRoot}" is already a relay worktree. Pass the original --repo path and use --base-ref <commit-sha> to build on an unlanded run.`,

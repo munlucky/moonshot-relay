@@ -1,9 +1,7 @@
 import { createDefaultBudgetPolicy, type BudgetPolicy } from '../contracts/policy.js';
 import type { RunStore } from '../storage/run-store.js';
 
-export type BudgetExceededReason =
-  | 'max_total_model_calls_exceeded'
-  | 'max_slice_model_calls_exceeded';
+export type BudgetExceededReason = 'max_total_model_calls_exceeded';
 
 export type ModelGatewayOutcome<T> =
   | {
@@ -35,7 +33,6 @@ export class ModelGateway {
   private readonly store: RunStore;
   readonly budget: BudgetPolicy;
   private loopTotalCalls = 0;
-  private readonly loopSliceCalls = new Map<string, number>();
 
   constructor(options: ModelGatewayOptions) {
     this.store = options.store;
@@ -44,7 +41,6 @@ export class ModelGateway {
 
   resetLoopWindow(): void {
     this.loopTotalCalls = 0;
-    this.loopSliceCalls.clear();
   }
 
   async invoke<T>(
@@ -52,9 +48,6 @@ export class ModelGateway {
     fn: () => Promise<T>,
   ): Promise<ModelGatewayOutcome<T>> {
     const counts = this.store.getModelCallCounts(input.runId, input.sliceId);
-    const currentLoopSliceCalls = input.sliceId !== null
-      ? (this.loopSliceCalls.get(input.sliceId) ?? 0)
-      : 0;
 
     if (this.loopTotalCalls >= this.budget.maxTotalModelCalls) {
       return {
@@ -64,19 +57,8 @@ export class ModelGateway {
         sliceModelCalls: counts.sliceModelCalls,
       };
     }
-    if (input.sliceId !== null && currentLoopSliceCalls >= this.budget.maxSliceModelCalls) {
-      return {
-        allowed: false,
-        reason: 'max_slice_model_calls_exceeded',
-        totalModelCalls: counts.totalModelCalls,
-        sliceModelCalls: counts.sliceModelCalls,
-      };
-    }
 
     this.loopTotalCalls += 1;
-    if (input.sliceId !== null) {
-      this.loopSliceCalls.set(input.sliceId, currentLoopSliceCalls + 1);
-    }
 
     const updated = this.store.incrementModelCall(input.runId, input.sliceId);
     const value = await fn();

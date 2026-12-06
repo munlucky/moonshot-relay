@@ -140,7 +140,7 @@ export class LoopRunner {
       store: options.store,
       budget: createDefaultBudgetPolicy(options.budget),
     });
-    this.retryPolicy = options.retryPolicy ?? createDefaultRetryPolicy(1);
+    this.retryPolicy = options.retryPolicy ?? createDefaultRetryPolicy(0);
     this.sessionTransitionPolicy = options.sessionTransitionPolicy ?? createDefaultSessionTransitionPolicy();
   }
 
@@ -441,10 +441,10 @@ export class LoopRunner {
         rawWorkerMessage: lastAttempt?.signals.rawMessage ?? null,
         contextTokens: lastAttempt?.facts.usage?.contextTokens ?? null,
         directive: isBlockedResume
-          ? `Run was previously paused with block reason: "${previousBlockReason}". Operator requested resume without guaranteeing external resolution. Inspect current state and choose continue_session, new_session, ask_user, or pause_blocked if still blocked.`
+          ? `Run was previously paused with block reason: "${previousBlockReason}". Operator requested resume. Inspect the preserved worktree and current state, and choose the next action.`
           : isBudgetJevResume
-            ? 'Run previously halted on continuous-loop budget before Jev judgment. Re-inspect the preserved state and choose the next action.'
-            : 'Jev judgment previously failed transiently. Re-inspect the preserved state and choose the next action.',
+            ? 'Run previously halted on continuous-loop budget before Jev judgment. Operator requested resume. Inspect the preserved state and choose the next action.'
+            : 'Jev judgment previously failed. Operator requested resume. Inspect the preserved state and choose the next action.',
       };
     } else {
       this.store.updateRunState({

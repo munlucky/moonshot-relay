@@ -183,7 +183,7 @@ test('FinalGate crash resume (0 worker calls), final-budget completion, model/ef
   // Budget = 1 model call total: worker consumes the 1st and final call, Host slice check + finalGate must NOT be blocked by budget!
   const crashingRunner = new LoopRunner({
     store,
-    budget: { maxSliceModelCalls: 1, maxTotalModelCalls: 1 },
+    budget: { maxTotalModelCalls: 1 },
     adapter: {
       async runTurn(req) {
         await writeFile(path.join(req.cwd, 'value.txt'), 'done');
@@ -215,7 +215,7 @@ test('FinalGate crash resume (0 worker calls), final-budget completion, model/ef
   let resumedWorkerCalls = 0;
   const resumedRunner = new LoopRunner({
     store,
-    budget: { maxSliceModelCalls: 1, maxTotalModelCalls: 1 },
+    budget: { maxTotalModelCalls: 1 },
     adapter: {
       async runTurn(req) {
         resumedWorkerCalls += 1;
@@ -241,7 +241,7 @@ test('FinalGate crash resume (0 worker calls), final-budget completion, model/ef
   let directJevCalls = 0;
   const directRunner = new LoopRunner({
     store,
-    budget: { maxSliceModelCalls: 1, maxTotalModelCalls: 1 },
+    budget: { maxTotalModelCalls: 1 },
     adapter: {
       async runTurn(req) {
         resumedWorkerCalls += 1;
@@ -557,7 +557,7 @@ test('Budget halt resume: resumeRun starts a fresh continuous-loop budget window
     let workerCalls = 0;
     const runner = new LoopRunner({
       store,
-      budget: { maxSliceModelCalls: 1, maxTotalModelCalls: 1 },
+      budget: { maxTotalModelCalls: 1 },
       adapter: {
         async runTurn(req) {
           workerCalls += 1;
@@ -634,7 +634,7 @@ test('Budget halt resume: resumeRun starts a fresh continuous-loop budget window
 
     const runner = new LoopRunner({
       store,
-      budget: { maxSliceModelCalls: 1, maxTotalModelCalls: 2 },
+      budget: { maxTotalModelCalls: 1 },
       adapter: {
         async runTurn(req) {
           workerCalls += 1;
@@ -677,14 +677,14 @@ test('Budget halt resume: resumeRun starts a fresh continuous-loop budget window
       worktreesRoot: path.join(stateDir, 'wt'),
     });
     assert.equal(halted.status, 'halted_budget');
-    assert.equal(halted.haltReason, 'max_slice_model_calls_exceeded');
+    assert.equal(halted.haltReason, 'max_total_model_calls_exceeded');
     assert.equal(halted.snapshot.run.needsJevOnResume, true);
     assert.deepEqual(events, ['worker:1']);
 
     // Resume with budget 2 so Jev (1) + worker (1) complete in one loop
     const resumedRunner = new LoopRunner({
       store,
-      budget: { maxSliceModelCalls: 2, maxTotalModelCalls: 4 },
+      budget: { maxTotalModelCalls: 4 },
       adapter: {
         async runTurn(req) {
           workerCalls += 1;

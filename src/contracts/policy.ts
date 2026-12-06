@@ -14,7 +14,6 @@ export interface VerificationCheckSummary {
 }
 
 export interface BudgetPolicy {
-  maxSliceModelCalls: number;
   maxTotalModelCalls: number;
 }
 
@@ -38,12 +37,11 @@ export interface SessionTransitionPolicy {
 
 export function createDefaultBudgetPolicy(overrides: Partial<BudgetPolicy> = {}): BudgetPolicy {
   return {
-    maxSliceModelCalls: overrides.maxSliceModelCalls ?? 12,
     maxTotalModelCalls: overrides.maxTotalModelCalls ?? 40,
   };
 }
 
-export function createDefaultRetryPolicy(maxRetries = 1): RetryPolicy {
+export function createDefaultRetryPolicy(maxRetries = 0): RetryPolicy {
   const limit = Math.max(0, Math.floor(maxRetries));
   return {
     shouldRetryJudgeCall({ failedAttempts }) {

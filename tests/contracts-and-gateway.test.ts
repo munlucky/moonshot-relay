@@ -179,7 +179,7 @@ test('ModelGateway & RunContext: shared budget gate counts all model calls and R
 
   const gateway = new ModelGateway({
     store,
-    budget: { maxSliceModelCalls: 2, maxTotalModelCalls: 3 },
+    budget: { maxTotalModelCalls: 2 },
   });
 
   const call1 = await gateway.invoke({ runId: 'gw-run', sliceId: 's1' }, async () => 'worker');
@@ -189,7 +189,7 @@ test('ModelGateway & RunContext: shared budget gate counts all model calls and R
   const call3 = await gateway.invoke({ runId: 'gw-run', sliceId: 's1' }, async () => 'blocked');
   assert.equal(call3.allowed, false);
   if (!call3.allowed) {
-    assert.equal(call3.reason, 'max_slice_model_calls_exceeded');
+    assert.equal(call3.reason, 'max_total_model_calls_exceeded');
     assert.equal(call3.totalModelCalls, 2);
     assert.equal(call3.sliceModelCalls, 2);
   }

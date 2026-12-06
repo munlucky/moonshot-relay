@@ -226,7 +226,6 @@ export class CodexJevJudge implements JevJudge {
         'You are the Jev judgment module of Moonshot Relay v2 running in read-only mode.',
         'Inspect the intact worktree and observed facts, then return a single minimal action decision.',
         'Never fabricate ungrounded checkpoint restores.',
-        'If execution failed due to external account quota, usage limit, or rate-limit exhaustion (e.g. usageLimitExceeded), return pause_blocked instead of retrying.',
       ].join(' '),
       ...(input.model ? { model: input.model } : {}),
       ...(input.effort ? { effort: input.effort } : {}),

@@ -453,7 +453,7 @@ test('E2E 3: Malformed worker signal, restore_checkpoint after read-only inspect
     jevJudge: pivotJudge,
   });
 
-  // Default RetryPolicy retries once -> 2 failed Jev calls -> pauses cleanly WITHOUT restoring!
+  // Default RetryPolicy (maxRetries=0) does not blindly retry -> 1 failed Jev call -> pauses cleanly WITHOUT restoring!
   const pausedUnavailable = await pivotRunner.startRun({
     runId: 'e2e-judge-unavailable',
     repoRoot,
@@ -461,9 +461,9 @@ test('E2E 3: Malformed worker signal, restore_checkpoint after read-only inspect
     worktreesRoot: path.join(stateDir, 'wt'),
   });
   assert.equal(pausedUnavailable.status, 'paused_judge_unavailable');
-  assert.equal(jevCalls, 2);
-  // 1 worker turn + 2 Jev attempts (initial + 1 retry) = 3 shared model calls!
-  assert.equal(pausedUnavailable.snapshot.run.totalModelCalls, 3);
+  assert.equal(jevCalls, 1);
+  // 1 worker turn + 1 Jev attempt (no blind retry) = 2 shared model calls!
+  assert.equal(pausedUnavailable.snapshot.run.totalModelCalls, 2);
   assert.equal(
     existsSync(path.join(pausedUnavailable.snapshot.run.worktreePath, 'scratch.tmp')),
     true,
