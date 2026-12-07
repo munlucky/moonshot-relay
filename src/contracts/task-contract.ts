@@ -150,8 +150,11 @@ export function normalizeTaskContract(input: TaskContractInput): TaskContract {
   const finalGateCommands = normalizeVerificationSpecs(input.finalGateCommands, 'finalGate');
   const finalGateSkipVerification = input.finalGateSkipVerification === true
     || (input.finalGateCommands === undefined && input.finalGateSkipVerification !== false);
+  // A final gate counts as declared when commands are supplied or skipping is explicitly declined.
+  const finalGateDeclared = input.finalGateCommands !== undefined
+    || input.finalGateSkipVerification === false;
   if (
-    input.finalGateCommands !== undefined
+    finalGateDeclared
     && finalGateCommands.length === 0
     && input.finalGateSkipVerification !== true
   ) {

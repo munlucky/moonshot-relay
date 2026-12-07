@@ -128,6 +128,38 @@ test('TaskContract: js-yaml preserves colons, raw SOT/ExecPlan passthrough, proj
   ].join('\n'));
   const skipped = await loadTaskContractFromDir(dir);
   assert.equal(skipped.slices[0]?.skipVerification, true);
+
+  // finalGate: omitting the item is allowed, but a declared final gate may not be empty.
+  const baseProgramInput = {
+    taskId: 'fg-program',
+    objective: 'Program input contract',
+    slices: [{ sliceId: 's1', objective: 'Do s1', verificationCommands: ['npm test'] }],
+  };
+  const omittedFinalGate = normalizeTaskContract({ ...baseProgramInput });
+  assert.equal(omittedFinalGate.finalGateSkipVerification, true);
+  assert.deepEqual(omittedFinalGate.finalGateCommands, []);
+
+  const explicitlySkipped = normalizeTaskContract({
+    ...baseProgramInput,
+    finalGateSkipVerification: true,
+  });
+  assert.equal(explicitlySkipped.finalGateSkipVerification, true);
+
+  assert.throws(
+    () => normalizeTaskContract({ ...baseProgramInput, finalGateSkipVerification: false }),
+    /verification_commands_empty:finalGate/,
+  );
+  assert.throws(
+    () => normalizeTaskContract({ ...baseProgramInput, finalGateCommands: [] }),
+    /verification_commands_empty:finalGate/,
+  );
+  const declaredFinalGate = normalizeTaskContract({
+    ...baseProgramInput,
+    finalGateSkipVerification: false,
+    finalGateCommands: ['npm run test:integration'],
+  });
+  assert.equal(declaredFinalGate.finalGateSkipVerification, false);
+  assert.equal(declaredFinalGate.finalGateCommands[0]?.command, 'npm run test:integration');
 });
 
 test('WorkerSignal & JevDecision: action-minimal parsing rejects impossible combinations', () => {
