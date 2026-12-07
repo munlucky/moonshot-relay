@@ -342,6 +342,16 @@ export class LoopRunner {
       });
     }
 
+    // Physical rule: once settlement is confirmed, unrecorded changes are preserved as an
+    // attempt commit BEFORE any state-specific resume path runs. Preservation never owns
+    // the run status; the state path below does.
+    let preserved: {
+      attemptId: string;
+      slice: SliceDefinition;
+      attemptCommitSha: string;
+      changedPaths: string[];
+    } | null = null;
+
     if (dirtyPaths.length > 0) {
       const attemptNumber = initialSnapshot.attempts.length + 1;
       const attemptId = `${run.runId}-attempt-${attemptNumber}`;
@@ -370,60 +380,62 @@ export class LoopRunner {
         workerSignal: null,
         rawMessage: null,
       });
-      this.store.updateRunState({
-        runId: run.runId,
-        status: 'running',
-        haltReason: null,
-        needsJevOnResume: false,
-      });
-      pendingJev = {
-        trigger: 'resumed_with_preserved_unrecorded_changes',
-        slice: recoverySlice,
+      preserved = {
         attemptId,
+        slice: recoverySlice,
         attemptCommitSha: committed.attemptCommitSha,
         changedPaths: committed.changedPaths,
-        mutatedPaths: [],
-        verificationChecks: [],
-        executionError: null,
-        workerSignal: null,
-        rawWorkerMessage: null,
-        contextTokens: null,
-        directive: 'Unrecorded changes were preserved in the recovery commit. Inspect the tree and choose how to proceed.',
       };
-    } else if (isUnsettled && input.confirmSettled === true) {
-      pendingJev = {
-        trigger: 'resumed_after_confirmed_settlement',
-        slice: activeSlice,
-        attemptId: initialSnapshot.attempts[initialSnapshot.attempts.length - 1]?.attemptId ?? null,
-        attemptCommitSha: worktree.getHeadSha(),
-        changedPaths: [],
-        mutatedPaths: [],
-        verificationChecks: [],
-        executionError: null,
-        workerSignal: null,
-        rawWorkerMessage: null,
-        contextTokens: null,
-        directive: 'Operator confirmed prior execution settled with a clean worktree. Choose how to proceed.',
-      };
-    } else if (run.status === 'paused_clarification') {
+    }
+
+    // Facts of the attempt that caused the pause, read from the pre-preservation snapshot
+    // so the recovery commit never shadows them.
+    // A recovery commit carries no observations, so it must not shadow the facts of the
+    // worker attempt that actually caused the pause (including across repeated resumes).
+    const attemptsWithFacts = initialSnapshot.attempts.filter((attempt) => (
+      attempt.facts.executionError !== null
+      || attempt.facts.usage !== null
+      || attempt.signals.workerSignal !== null
+      || attempt.signals.rawMessage !== null
+      || initialSnapshot.verifications.some((v) => v.attemptId === attempt.attemptId)
+    ));
+    const pausingAttempt = attemptsWithFacts[attemptsWithFacts.length - 1]
+      ?? initialSnapshot.attempts[initialSnapshot.attempts.length - 1]
+      ?? null;
+    const pausingVerifications = pausingAttempt
+      ? initialSnapshot.verifications.filter((v) => v.attemptId === pausingAttempt.attemptId)
+      : [];
+    const preservedFact = preserved
+      ? 'Unrecorded changes were preserved in a recovery commit, so the current tree is that commit; the execution and verification facts provided describe the previous attempt.'
+      : null;
+    const currentTreeCommitSha = preserved?.attemptCommitSha
+      ?? pausingAttempt?.facts.attemptCommitSha
+      ?? worktree.getHeadSha();
+    const currentChangedPaths = preserved?.changedPaths ?? pausingAttempt?.facts.changedPaths ?? [];
+
+    if (run.status === 'paused_clarification') {
       const answer = input.clarificationAnswer?.trim();
       if (!answer) {
+        // Still waiting on the user: preserving changes does not consume the pending question.
         return this.buildResult(run.runId, 0, null);
       }
       const askedQuestion = run.pendingPrompt?.trim() || null;
       const { snapshot: postPhaseSnapshot, targetSlice } = this.ensureWorkerExecutionPhase(
         initialSnapshot,
-        activeSlice,
+        preserved?.slice ?? activeSlice,
       );
-      const clarificationDirective = askedQuestion
-        ? [
+      const clarificationDirective = [
+        ...(askedQuestion
+          ? [
             'Clarification resolved:',
             `Question asked to user: ${askedQuestion}`,
             `User answer: ${answer}`,
-            '',
-            `Continue implementing slice "${targetSlice?.sliceId ?? 'current'}".`,
-          ].join('\n')
-        : `User clarification received:\n${answer}\n\nContinue implementing slice "${targetSlice?.sliceId ?? 'current'}".`;
+          ]
+          : ['User clarification received:', answer]),
+        ...(preservedFact ? ['', preservedFact] : []),
+        '',
+        `Continue implementing slice "${targetSlice?.sliceId ?? 'current'}".`,
+      ].join('\n');
       const nextPrompt = renderRunContext({
         target: 'worker',
         contract: run.contract,
@@ -431,6 +443,12 @@ export class LoopRunner {
         completedSliceIds: completedSliceIdsOf(postPhaseSnapshot),
         startBaselineSha: run.startBaselineSha,
         verifiedCheckpointSha: run.verifiedCheckpointSha,
+        lastAttemptCommitSha: currentTreeCommitSha,
+        contextTokens: pausingAttempt?.facts.usage?.contextTokens ?? null,
+        executionError: pausingAttempt?.facts.executionError ?? null,
+        changedPaths: currentChangedPaths,
+        mutatedPaths: pausingAttempt?.facts.mutatedPaths ?? [],
+        verificationChecks: toCheckSummaries(pausingVerifications),
         conditionalNotes: run.conditionalNotes,
         directive: clarificationDirective,
       });
@@ -449,10 +467,6 @@ export class LoopRunner {
       const isBudgetJevResume = run.status === 'halted_budget' && run.needsJevOnResume;
       const previousHaltFact = run.haltReason?.trim() || null;
       const previousBlockReason = previousHaltFact ?? 'unspecified_blocker';
-      const lastAttempt = initialSnapshot.attempts[initialSnapshot.attempts.length - 1] ?? null;
-      const lastVerifications = lastAttempt
-        ? initialSnapshot.verifications.filter((v) => v.attemptId === lastAttempt.attemptId)
-        : [];
       this.store.updateRunState({
         runId: run.runId,
         status: 'running',
@@ -468,26 +482,65 @@ export class LoopRunner {
             : isBudgetJevResume
               ? 'resumed_after_budget_halt'
               : 'resumed_judge_retry',
-        slice: isFinalAcceptanceResume ? null : activeSlice,
-        attemptId: lastAttempt?.attemptId ?? null,
-        attemptCommitSha: lastAttempt?.facts.attemptCommitSha ?? worktree.getHeadSha(),
-        changedPaths: lastAttempt?.facts.changedPaths ?? [],
-        mutatedPaths: lastAttempt?.facts.mutatedPaths ?? [],
-        verificationChecks: toCheckSummaries(lastVerifications),
-        executionError: lastAttempt?.facts.executionError ?? null,
-        workerSignal: lastAttempt?.signals.workerSignal ?? null,
-        rawWorkerMessage: lastAttempt?.signals.rawMessage ?? null,
-        contextTokens: lastAttempt?.facts.usage?.contextTokens ?? null,
-        directive: isFinalAcceptanceResume
-          ? [
-            ...(previousHaltFact ? [`Previous halt fact: "${previousHaltFact}".`] : []),
-            'Resuming final acceptance review. Inspect the worktree read-only against the Task SOT (acceptance criteria, constraints, non-goals) and any Project Reference Docs. Return approve_completion if satisfied, or continue_session / new_session / ask_user / pause_blocked if gaps remain.',
-          ].join(' ')
-          : isBlockedResume
-            ? `Run was previously paused with block reason: "${previousBlockReason}". Operator requested resume. Inspect the preserved worktree and current state, and choose the next action.`
-            : isBudgetJevResume
-              ? 'Run previously halted on continuous-loop budget before Jev judgment. Operator requested resume. Inspect the preserved state and choose the next action.'
-              : 'Jev judgment previously failed. Operator requested resume. Inspect the preserved state and choose the next action.',
+        slice: isFinalAcceptanceResume ? null : (preserved?.slice ?? activeSlice),
+        attemptId: preserved?.attemptId ?? pausingAttempt?.attemptId ?? null,
+        attemptCommitSha: currentTreeCommitSha,
+        changedPaths: currentChangedPaths,
+        mutatedPaths: pausingAttempt?.facts.mutatedPaths ?? [],
+        verificationChecks: toCheckSummaries(pausingVerifications),
+        executionError: pausingAttempt?.facts.executionError ?? null,
+        workerSignal: pausingAttempt?.signals.workerSignal ?? null,
+        rawWorkerMessage: pausingAttempt?.signals.rawMessage ?? null,
+        contextTokens: pausingAttempt?.facts.usage?.contextTokens ?? null,
+        directive: [
+          ...(preservedFact ? [preservedFact] : []),
+          ...(isFinalAcceptanceResume
+            ? [
+              ...(previousHaltFact ? [`Previous halt fact: "${previousHaltFact}".`] : []),
+              'Resuming final acceptance review. Inspect the worktree read-only against the Task SOT (acceptance criteria, constraints, non-goals) and any Project Reference Docs. Return approve_completion if satisfied, or continue_session / new_session / ask_user / pause_blocked if gaps remain.',
+            ]
+            : isBlockedResume
+              ? [`Run was previously paused with block reason: "${previousBlockReason}". Operator requested resume. Inspect the preserved worktree and current state, and choose the next action.`]
+              : isBudgetJevResume
+                ? ['Run previously halted on continuous-loop budget before Jev judgment. Operator requested resume. Inspect the preserved state and choose the next action.']
+                : ['Jev judgment previously failed. Operator requested resume. Inspect the preserved state and choose the next action.']),
+        ].join(' '),
+      };
+    } else if (preserved) {
+      this.store.updateRunState({
+        runId: run.runId,
+        status: 'running',
+        haltReason: null,
+        needsJevOnResume: false,
+      });
+      pendingJev = {
+        trigger: 'resumed_with_preserved_unrecorded_changes',
+        slice: preserved.slice,
+        attemptId: preserved.attemptId,
+        attemptCommitSha: preserved.attemptCommitSha,
+        changedPaths: preserved.changedPaths,
+        mutatedPaths: pausingAttempt?.facts.mutatedPaths ?? [],
+        verificationChecks: toCheckSummaries(pausingVerifications),
+        executionError: pausingAttempt?.facts.executionError ?? null,
+        workerSignal: pausingAttempt?.signals.workerSignal ?? null,
+        rawWorkerMessage: pausingAttempt?.signals.rawMessage ?? null,
+        contextTokens: pausingAttempt?.facts.usage?.contextTokens ?? null,
+        directive: `${preservedFact ?? ''} Inspect the tree and choose how to proceed.`.trim(),
+      };
+    } else if (isUnsettled && input.confirmSettled === true) {
+      pendingJev = {
+        trigger: 'resumed_after_confirmed_settlement',
+        slice: activeSlice,
+        attemptId: pausingAttempt?.attemptId ?? null,
+        attemptCommitSha: worktree.getHeadSha(),
+        changedPaths: [],
+        mutatedPaths: [],
+        verificationChecks: [],
+        executionError: null,
+        workerSignal: null,
+        rawWorkerMessage: null,
+        contextTokens: null,
+        directive: 'Operator confirmed prior execution settled with a clean worktree. Choose how to proceed.',
       };
     } else {
       this.store.updateRunState({
@@ -1275,6 +1328,8 @@ export class LoopRunner {
         ...(input.request.independentBoundary !== undefined
           ? { independentBoundary: input.request.independentBoundary }
           : {}),
+        executionError: input.request.executionError,
+        rawWorkerMessage: input.request.rawWorkerMessage,
         changedPaths: input.request.changedPaths,
         mutatedPaths: input.request.mutatedPaths,
         verificationChecks: input.request.verificationChecks,
@@ -1317,6 +1372,8 @@ export class LoopRunner {
       ...(input.request.independentBoundary !== undefined
         ? { independentBoundary: input.request.independentBoundary }
         : {}),
+      executionError: input.request.executionError,
+      rawWorkerMessage: input.request.rawWorkerMessage,
       changedPaths: decision.workspace === 'restore_checkpoint' ? [] : input.request.changedPaths,
       mutatedPaths: decision.workspace === 'restore_checkpoint' ? [] : input.request.mutatedPaths,
       verificationChecks: input.request.verificationChecks,
