@@ -77,6 +77,11 @@ export interface LoopRunResult {
 interface PendingJevRequest {
   trigger: string;
   slice: SliceDefinition | null;
+  /**
+   * The attempt whose observed facts this request carries. Jev's decision is recorded
+   * against it, so the ledger link stays usable as the fact source on later resumes.
+   * The current tree is reported separately through `attemptCommitSha`.
+   */
   attemptId: string | null;
   attemptCommitSha: string | null;
   changedPaths: string[];
@@ -492,7 +497,7 @@ export class LoopRunner {
               ? 'resumed_after_budget_halt'
               : 'resumed_judge_retry',
         slice: isFinalAcceptanceResume ? null : (preserved?.slice ?? activeSlice),
-        attemptId: preserved?.attemptId ?? pausingAttempt?.attemptId ?? null,
+        attemptId: pausingAttempt?.attemptId ?? preserved?.attemptId ?? null,
         attemptCommitSha: currentTreeCommitSha,
         changedPaths: currentChangedPaths,
         mutatedPaths: pausingAttempt?.facts.mutatedPaths ?? [],
@@ -525,7 +530,7 @@ export class LoopRunner {
       pendingJev = {
         trigger: 'resumed_with_preserved_unrecorded_changes',
         slice: preserved.slice,
-        attemptId: preserved.attemptId,
+        attemptId: pausingAttempt?.attemptId ?? preserved.attemptId,
         attemptCommitSha: preserved.attemptCommitSha,
         changedPaths: preserved.changedPaths,
         mutatedPaths: pausingAttempt?.facts.mutatedPaths ?? [],

@@ -432,3 +432,61 @@ test('A worker turn with no observations is still the pause point: resume must n
     'the tree basis must be the actual HEAD',
   );
 });
+
+test('Repeated blocked resumes keep the original observations: the Jev decision is recorded on the attempt whose facts were judged', async (t) => {
+  const env = await createEnv('relay-rc-repeat');
+  t.after(() => disposeEnv(env));
+
+  const adapter: WorkerAdapter = {
+    async runTurn(req: WorkerTurnRequest): Promise<WorkerTurnOutcome> {
+      await writeFile(path.join(req.cwd, 'value.txt'), 'done');
+      return readyOutcome(req, 1);
+    },
+  };
+
+  const jevInputs: JevJudgeInput[] = [];
+  const judge: JevJudge = {
+    async judge(input): Promise<JevDecision> {
+      jevInputs.push(input);
+      return { action: 'pause_blocked', reason: `blocked-${jevInputs.length}` };
+    },
+  };
+
+  const runner = new LoopRunner({
+    store: env.store,
+    adapter,
+    jevJudge: judge,
+    factCollector: new ShellFactCollector(),
+  });
+
+  const blocked = await runner.startRun({
+    runId: 'rc-repeat',
+    repoRoot: env.repo,
+    contract: mutatingContract('resume-repeat'),
+    worktreesRoot: env.worktreesRoot,
+  });
+  assert.equal(blocked.status, 'paused_blocked');
+  assert.equal(jevInputs[0]?.context.trigger, 'verification_mutated_worktree');
+
+  // Resume #1 preserves the verification mutation as a recovery commit.
+  const second = await runner.resumeRun({ runId: 'rc-repeat' });
+  assert.equal(second.status, 'paused_blocked');
+
+  // Resume #2 (clean tree) must still carry the observations that caused the first block.
+  const third = await runner.resumeRun({ runId: 'rc-repeat' });
+  assert.equal(third.status, 'paused_blocked');
+  assert.equal(jevInputs.length, 3);
+
+  for (const [idx, context] of jevInputs.map((item) => item.context).entries()) {
+    assert.equal(
+      context.verificationChecks?.length ?? 0,
+      1,
+      `Jev input ${idx + 1} must keep the verification result that caused the block`,
+    );
+    assert.equal(
+      context.contextTokens,
+      4_000,
+      `Jev input ${idx + 1} must keep the observed context usage`,
+    );
+  }
+});
