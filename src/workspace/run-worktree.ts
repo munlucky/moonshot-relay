@@ -114,7 +114,8 @@ const canonicalDir = (targetPath: string): string => {
 
 /**
  * Lossless parser for `git status --porcelain=v1 -z -uall`.
- * Preserves leading status whitespace, spaces in paths, and Unicode characters.
+ * Preserves spaces, Unicode characters, and backslashes that are part of a real
+ * path (git already reports every path with `/` separators on all platforms).
  */
 export const parsePorcelainZPaths = (rawOutput: string): string[] => {
   if (!rawOutput) return [];
@@ -125,7 +126,7 @@ export const parsePorcelainZPaths = (rawOutput: string): string[] => {
     if (!entry || entry.length < 4) continue;
     const x = entry[0] ?? ' ';
     const y = entry[1] ?? ' ';
-    const filePath = entry.slice(3).replaceAll('\\', '/');
+    const filePath = entry.slice(3);
     if (filePath) paths.push(filePath);
     if (x === 'R' || x === 'C' || y === 'R' || y === 'C') {
       i += 1;

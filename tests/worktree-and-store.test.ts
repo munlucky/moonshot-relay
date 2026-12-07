@@ -51,6 +51,11 @@ test('Worktree: lossless -z paths, settled commit guard, checkpoint restore, squ
     parsePorcelainZPaths(' M value.txt\0?? dir/my file.txt\0R  new.txt\0old.txt\0'),
     ['dir/my file.txt', 'new.txt', 'value.txt'],
   );
+  // A backslash can be part of a real POSIX path and must not be rewritten.
+  assert.deepEqual(
+    parsePorcelainZPaths('?? weird\\name.txt\0 M src/a.ts\0'),
+    ['src/a.ts', 'weird\\name.txt'],
+  );
 
   const mainRepo = await createRepo('relay-v2-wt-main-');
   const devDir = await mkdtemp(path.join(os.tmpdir(), 'relay-v2-wt-dev-'));
