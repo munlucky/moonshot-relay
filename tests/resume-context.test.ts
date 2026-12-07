@@ -66,6 +66,19 @@ const failedOutcome = (req: WorkerTurnRequest, idx: number): WorkerTurnOutcome =
   rawMessage: 'partial natural language output',
 });
 
+const emptyOutcome = (req: WorkerTurnRequest, idx: number): WorkerTurnOutcome => ({
+  runId: req.runId,
+  threadId: req.resumeThreadId ?? `thread-${idx}`,
+  turnId: `turn-${idx}`,
+  status: 'completed',
+  turnSettled: true,
+  usage: null,
+  executionError: null,
+  signalStatus: 'invalid',
+  signal: null,
+  rawMessage: null,
+});
+
 interface Env {
   store: RunStore;
   stateDir: string;
@@ -211,7 +224,9 @@ test('Resume without an answer preserves changes but keeps the question pending,
   );
   assert.equal(stillPaused.snapshot.attempts.length, 2);
 
-  // Answering later: the recovery commit must not shadow the facts of the pausing worker attempt.
+  // Answering later: the current tree basis must be the recovery commit (actual HEAD) while
+  // the facts still describe the pausing worker attempt.
+  const headAfterPreserve = git(worktreePath, ['rev-parse', 'HEAD']);
   const answered = await runner.resumeRun({
     runId: 'rc-noanswer',
     clarificationAnswer: 'USE-JSON-LINES',
@@ -224,6 +239,8 @@ test('Resume without an answer preserves changes but keeps the question pending,
     'Verification Mutated Paths: generated.txt',
     MUTATING_CMD,
     'Observed Context Tokens: 4000',
+    `Last Attempt Commit SHA: ${headAfterPreserve}`,
+    `The current worktree is at commit ${headAfterPreserve}`,
   ]) {
     assert.ok(resumedPrompt.includes(needle), `Expected resumed worker prompt to include: ${needle}`);
   }
@@ -348,5 +365,70 @@ test('Final acceptance resume after preservation separates the current tree from
   assert.ok(
     directive.includes('Previous halt fact: "needs-manual-check"'),
     'the previous halt fact must survive the resume',
+  );
+});
+
+test('A worker turn with no observations is still the pause point: resume must not replay an older attempt error', async (t) => {
+  const env = await createEnv('relay-rc-empty');
+  t.after(() => disposeEnv(env));
+
+  const workerCalls: string[] = [];
+  const adapter: WorkerAdapter = {
+    async runTurn(req: WorkerTurnRequest): Promise<WorkerTurnOutcome> {
+      workerCalls.push(req.prompt);
+      const idx = workerCalls.length;
+      // 1st turn fails with an execution error, 2nd turn returns nothing observable.
+      return idx === 1 ? failedOutcome(req, idx) : emptyOutcome(req, idx);
+    },
+  };
+
+  const jevInputs: JevJudgeInput[] = [];
+  const judge: JevJudge = {
+    async judge(input): Promise<JevDecision> {
+      jevInputs.push(input);
+      return jevInputs.length === 1
+        ? { action: 'continue_session', directive: 'Retry after the failure' }
+        : { action: 'pause_blocked', reason: 'worker returned nothing observable' };
+    },
+  };
+
+  const runner = new LoopRunner({
+    store: env.store,
+    adapter,
+    jevJudge: judge,
+    factCollector: new ShellFactCollector(),
+  });
+
+  const blocked = await runner.startRun({
+    runId: 'rc-empty',
+    repoRoot: env.repo,
+    contract: normalizeTaskContract({
+      taskId: 'resume-empty',
+      objective: 'Never misattribute an older attempt',
+      slices: [{ sliceId: 's1', objective: 'Write value', verificationCommands: [PASS_CMD] }],
+      finalGateSkipVerification: true,
+    }),
+    worktreesRoot: env.worktreesRoot,
+  });
+  assert.equal(blocked.status, 'paused_blocked');
+  assert.equal(workerCalls.length, 2);
+  assert.equal(jevInputs[0]?.context.executionError?.message, 'boom-1');
+  assert.equal(jevInputs[1]?.context.executionError, null);
+
+  const resumed = await runner.resumeRun({ runId: 'rc-empty' });
+  assert.equal(resumed.status, 'paused_blocked');
+  assert.equal(jevInputs.length, 3);
+  const resumedContext = jevInputs[2]?.context;
+  assert.equal(resumedContext?.trigger, 'resumed_from_blocked');
+  assert.equal(
+    resumedContext?.executionError,
+    null,
+    'the empty second attempt is the pause point, so no older error may reappear',
+  );
+  assert.equal(resumedContext?.workerSignal, null);
+  assert.equal(
+    resumedContext?.lastAttemptCommitSha,
+    git(blocked.snapshot.run.worktreePath, ['rev-parse', 'HEAD']),
+    'the tree basis must be the actual HEAD',
   );
 });

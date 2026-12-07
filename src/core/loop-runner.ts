@@ -388,30 +388,39 @@ export class LoopRunner {
       };
     }
 
-    // Facts of the attempt that caused the pause, read from the pre-preservation snapshot
-    // so the recovery commit never shadows them.
-    // A recovery commit carries no observations, so it must not shadow the facts of the
-    // worker attempt that actually caused the pause (including across repeated resumes).
-    const attemptsWithFacts = initialSnapshot.attempts.filter((attempt) => (
-      attempt.facts.executionError !== null
-      || attempt.facts.usage !== null
-      || attempt.signals.workerSignal !== null
-      || attempt.signals.rawMessage !== null
-      || initialSnapshot.verifications.some((v) => v.attemptId === attempt.attemptId)
-    ));
-    const pausingAttempt = attemptsWithFacts[attemptsWithFacts.length - 1]
+    // Current tree basis: the actual HEAD, joined to the attempt that recorded that commit.
+    const currentTreeCommitSha = worktree.getHeadSha();
+    const currentChangedPaths = preserved?.changedPaths
+      ?? initialSnapshot.attempts.find(
+        (attempt) => attempt.facts.attemptCommitSha === currentTreeCommitSha,
+      )?.facts.changedPaths
+      ?? [];
+
+    // Facts of the attempt that caused the pause, selected only through explicit ledger
+    // links: a Jev decision is recorded on the attempt Jev judged, so a decision-driven
+    // pause points at that attempt; otherwise the newest recorded attempt is the pause
+    // point (a recovery commit made in THIS resume is not in `initialSnapshot`).
+    const pausedByJevDecision = run.status === 'paused_clarification' || run.status === 'paused_blocked';
+    const judgedAttempt = pausedByJevDecision
+      ? ([...initialSnapshot.attempts].reverse().find(
+        (attempt) => attempt.signals.jevDecision !== null,
+      ) ?? null)
+      : null;
+    const pausingAttempt = judgedAttempt
       ?? initialSnapshot.attempts[initialSnapshot.attempts.length - 1]
       ?? null;
     const pausingVerifications = pausingAttempt
       ? initialSnapshot.verifications.filter((v) => v.attemptId === pausingAttempt.attemptId)
       : [];
-    const preservedFact = preserved
-      ? 'Unrecorded changes were preserved in a recovery commit, so the current tree is that commit; the execution and verification facts provided describe the previous attempt.'
+    const treeBasisMovedOn = pausingAttempt !== null
+      && pausingAttempt.facts.attemptCommitSha !== null
+      && pausingAttempt.facts.attemptCommitSha !== currentTreeCommitSha;
+    const treeBasisFact = treeBasisMovedOn
+      ? [
+        ...(preserved ? ['Unrecorded changes were preserved in a recovery commit.'] : []),
+        `The current worktree is at commit ${currentTreeCommitSha}; the execution and verification facts provided describe the earlier attempt ${pausingAttempt?.facts.attemptCommitSha}.`,
+      ].join(' ')
       : null;
-    const currentTreeCommitSha = preserved?.attemptCommitSha
-      ?? pausingAttempt?.facts.attemptCommitSha
-      ?? worktree.getHeadSha();
-    const currentChangedPaths = preserved?.changedPaths ?? pausingAttempt?.facts.changedPaths ?? [];
 
     if (run.status === 'paused_clarification') {
       const answer = input.clarificationAnswer?.trim();
@@ -432,7 +441,7 @@ export class LoopRunner {
             `User answer: ${answer}`,
           ]
           : ['User clarification received:', answer]),
-        ...(preservedFact ? ['', preservedFact] : []),
+        ...(treeBasisFact ? ['', treeBasisFact] : []),
         '',
         `Continue implementing slice "${targetSlice?.sliceId ?? 'current'}".`,
       ].join('\n');
@@ -493,7 +502,7 @@ export class LoopRunner {
         rawWorkerMessage: pausingAttempt?.signals.rawMessage ?? null,
         contextTokens: pausingAttempt?.facts.usage?.contextTokens ?? null,
         directive: [
-          ...(preservedFact ? [preservedFact] : []),
+          ...(treeBasisFact ? [treeBasisFact] : []),
           ...(isFinalAcceptanceResume
             ? [
               ...(previousHaltFact ? [`Previous halt fact: "${previousHaltFact}".`] : []),
@@ -525,7 +534,7 @@ export class LoopRunner {
         workerSignal: pausingAttempt?.signals.workerSignal ?? null,
         rawWorkerMessage: pausingAttempt?.signals.rawMessage ?? null,
         contextTokens: pausingAttempt?.facts.usage?.contextTokens ?? null,
-        directive: `${preservedFact ?? ''} Inspect the tree and choose how to proceed.`.trim(),
+        directive: `Unrecorded changes were preserved in a recovery commit (${preserved.attemptCommitSha}). ${treeBasisFact ?? ''} Inspect the tree and choose how to proceed.`.replace(/\s+/g, ' ').trim(),
       };
     } else if (isUnsettled && input.confirmSettled === true) {
       pendingJev = {
