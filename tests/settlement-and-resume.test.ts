@@ -765,3 +765,92 @@ test('Budget halt resume: resumeRun starts a fresh continuous-loop budget window
     assert.equal((await readFile(path.join(repo, 'value.txt'), 'utf8')).replace(/\r\n/g, '\n'), 'recovered-after-jev');
   }
 });
+
+test('Landing precondition: Jev approval never lands a tree that differs from the slice checkpoint', async (t) => {
+  const repo = await createRepo('relay-landing-repo-');
+  const stateDir = await mkdtemp(path.join(os.tmpdir(), 'relay-landing-state-'));
+  const store = new RunStore(path.join(stateDir, 'relay.sqlite'));
+  t.after(async () => {
+    store.close();
+    await safeRm(stateDir);
+    await safeRm(repo);
+  });
+
+  const contract = normalizeTaskContract({
+    taskId: 'landing-guard',
+    objective: 'Guard the landing tree',
+    slices: [{ sliceId: 's1', objective: 'Write value', verificationCommands: [PASS_CMD] }],
+    finalGateSkipVerification: true,
+  });
+
+  let workerCalls = 0;
+  const adapter: WorkerAdapter = {
+    async runTurn(req: WorkerTurnRequest): Promise<WorkerTurnOutcome> {
+      workerCalls += 1;
+      await writeFile(path.join(req.cwd, 'value.txt'), 'done');
+      return readyOutcome(req, workerCalls);
+    },
+  };
+
+  const jevDirectives: string[] = [];
+  let jevCalls = 0;
+  let worktreePath = '';
+  const judge: JevJudge = {
+    async judge(input) {
+      jevCalls += 1;
+      jevDirectives.push(input.context.directive);
+      worktreePath = input.worktreePath;
+      if (jevCalls === 1) {
+        // A writer during the Jev turn (read-only boundary failure or external actor)
+        await writeFile(path.join(input.worktreePath, 'stray.txt'), 'written during jev turn');
+      }
+      return { action: 'approve_completion', summary: 'Looks complete' };
+    },
+  };
+
+  const runner = new LoopRunner({
+    store,
+    adapter,
+    jevJudge: judge,
+    factCollector: new ShellFactCollector(),
+  });
+
+  // 1. Dirty worktree at the completion boundary -> approval lands nothing
+  const first = await runner.startRun({
+    runId: 'landing-1',
+    repoRoot: repo,
+    contract,
+    worktreesRoot: path.join(stateDir, 'wt'),
+    landToTargetBranch: true,
+  });
+  assert.equal(first.status, 'paused_blocked');
+  assert.match(first.haltReason ?? '', /^completion_worktree_dirty:stray\.txt$/);
+  assert.equal(first.landed, false);
+  assert.equal(first.snapshot.run.finalCommitSha, null);
+  const checkpointSha = first.verifiedCheckpointSha;
+  assert.ok(checkpointSha, 'Slice completion must record a checkpoint');
+
+  // 2. Clean tree with an unverified extra commit -> still refused, prior fact reaches Jev
+  git(worktreePath, ['add', '-A']);
+  git(worktreePath, ['commit', '-m', 'manual commit outside verification']);
+  const second = await runner.resumeRun({ runId: 'landing-1', landToTargetBranch: true });
+  assert.equal(second.status, 'paused_blocked');
+  assert.match(
+    second.haltReason ?? '',
+    /^completion_tree_mismatch:expected=[0-9a-f]{40},actual=[0-9a-f]{40}$/,
+  );
+  assert.equal(second.landed, false);
+  assert.equal(second.snapshot.run.finalCommitSha, null);
+  assert.ok(
+    jevDirectives[1]?.includes('completion_worktree_dirty'),
+    'Final acceptance resume must carry the previous halt fact',
+  );
+
+  // 3. Back on the checkpoint tree -> the same approval completes and lands
+  git(worktreePath, ['reset', '--hard', checkpointSha]);
+  const third = await runner.resumeRun({ runId: 'landing-1', landToTargetBranch: true });
+  assert.equal(third.status, 'completed');
+  assert.equal(third.landed, true);
+  assert.equal(await readFile(path.join(repo, 'value.txt'), 'utf8'), 'done');
+  assert.equal(workerCalls, 1, 'No extra worker turn was needed');
+});

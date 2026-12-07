@@ -130,6 +130,32 @@ const toCheckSummaries = (
   stderrExcerpt: c.stderrExcerpt,
 }));
 
+const MAX_REPORTED_DIRTY_PATHS = 10;
+
+/**
+ * Landing precondition: the tree about to be squashed must be the tree recorded as the
+ * slice checkpoint (verification passed, or explicitly skipped per contract).
+ * Returns the observed blocking fact, or null when the landing tree is proven.
+ */
+const observeLandingPrecondition = (
+  worktree: RunWorktreeHandle,
+  verifiedCheckpointSha: string | null,
+): string | null => {
+  if (!verifiedCheckpointSha) {
+    return 'completion_checkpoint_missing';
+  }
+  const dirtyPaths = worktree.getStatusChangedPaths();
+  if (dirtyPaths.length > 0) {
+    return `completion_worktree_dirty:${dirtyPaths.slice(0, MAX_REPORTED_DIRTY_PATHS).join(',')}`;
+  }
+  const checkpointTree = worktree.getTreeSha(verifiedCheckpointSha);
+  const headTree = worktree.getTreeSha('HEAD');
+  if (headTree !== checkpointTree) {
+    return `completion_tree_mismatch:expected=${checkpointTree},actual=${headTree}`;
+  }
+  return null;
+};
+
 export class LoopRunner {
   private readonly store: RunStore;
   private readonly adapter: WorkerAdapter;
@@ -421,7 +447,8 @@ export class LoopRunner {
     ) {
       const isBlockedResume = run.status === 'paused_blocked';
       const isBudgetJevResume = run.status === 'halted_budget' && run.needsJevOnResume;
-      const previousBlockReason = run.haltReason?.trim() || 'unspecified_blocker';
+      const previousHaltFact = run.haltReason?.trim() || null;
+      const previousBlockReason = previousHaltFact ?? 'unspecified_blocker';
       const lastAttempt = initialSnapshot.attempts[initialSnapshot.attempts.length - 1] ?? null;
       const lastVerifications = lastAttempt
         ? initialSnapshot.verifications.filter((v) => v.attemptId === lastAttempt.attemptId)
@@ -452,7 +479,10 @@ export class LoopRunner {
         rawWorkerMessage: lastAttempt?.signals.rawMessage ?? null,
         contextTokens: lastAttempt?.facts.usage?.contextTokens ?? null,
         directive: isFinalAcceptanceResume
-          ? 'Resuming final acceptance review. Inspect the worktree read-only against the Task SOT (acceptance criteria, constraints, non-goals) and any Project Reference Docs. Return approve_completion if satisfied, or continue_session / new_session / ask_user / pause_blocked if gaps remain.'
+          ? [
+            ...(previousHaltFact ? [`Previous halt fact: "${previousHaltFact}".`] : []),
+            'Resuming final acceptance review. Inspect the worktree read-only against the Task SOT (acceptance criteria, constraints, non-goals) and any Project Reference Docs. Return approve_completion if satisfied, or continue_session / new_session / ask_user / pause_blocked if gaps remain.',
+          ].join(' ')
           : isBlockedResume
             ? `Run was previously paused with block reason: "${previousBlockReason}". Operator requested resume. Inspect the preserved worktree and current state, and choose the next action.`
             : isBudgetJevResume
@@ -1142,6 +1172,19 @@ export class LoopRunner {
           restoreAction: 'none',
           restoredToSha: null,
         });
+      }
+
+      const landingBlocker = observeLandingPrecondition(
+        input.worktree,
+        run.verifiedCheckpointSha,
+      );
+      if (landingBlocker) {
+        this.store.updateRunState({
+          runId: input.runId,
+          status: 'paused_blocked',
+          haltReason: landingBlocker,
+        });
+        return { continueLoop: false, decision };
       }
 
       const squash = input.worktree.squashCommitsForLanding({
