@@ -20,16 +20,29 @@ export type RunStatus =
   | 'halted_budget'
   | 'completed';
 
-export type ExecutionPhase = 'slice_execution' | 'final_gate';
+export type ExecutionPhase = 'preparation' | 'slice_execution' | 'final_gate';
 export type SliceStatus = 'pending' | 'active' | 'completed';
 export type RestoreAction = 'none' | 'keep' | 'restore_checkpoint';
 export type AgentKind = 'codex' | 'claude' | 'agy' | 'qwen' | 'ade';
+export type DecisionCallRole = 'jev' | 'advisor' | 'investigation';
+
+export interface RoleModelConfig {
+  workerModel?: string | null;
+  workerEffort?: string | null;
+  jevModel?: string | null;
+  jevEffort?: string | null;
+  advisorModel?: string | null;
+  advisorEffort?: string | null;
+}
 
 export interface RunRecord {
   runId: string;
   repoRoot: string;
   contractDir: string | null;
   contract: TaskContract | null;
+  draftContract: TaskContract | null;
+  requestText: string | null;
+  requestSource: string | null;
   targetBranch: string | null;
   worktreePath: string;
   runBranch: string;
@@ -46,12 +59,15 @@ export interface RunRecord {
   agent: AgentKind;
   model: string | null;
   effort: string | null;
+  roleModels: RoleModelConfig | null;
   activeSliceId: string | null;
   activeThreadId: string | null;
   status: RunStatus;
   haltReason: string | null;
   pendingPrompt: string | null;
   pendingQuestionId: string | null;
+  pendingAdvisorQuestion: string | null;
+  pendingAdvisorParentCallId: string | null;
   conditionalNotes: ConditionalNote[];
   createdAt: string;
   updatedAt: string;
@@ -128,12 +144,15 @@ export interface DecisionCallRecord {
   callId: string;
   runId: string;
   kind: string;
+  role: DecisionCallRole;
   sourceAttemptId: string | null;
   parentCallId: string | null;
   trigger: string;
   model: string | null;
   effort: string | null;
   decisionJson: Record<string, unknown> | null;
+  reportText: string | null;
+  usage: WorkerUsage | null;
   errorMessage: string | null;
   createdAt: string;
 }
@@ -149,15 +168,20 @@ export interface CreateRunInput {
   runId: string;
   repoRoot: string;
   contractDir: string | null;
-  contract: TaskContract;
+  contract?: TaskContract | null;
+  draftContract?: TaskContract | null;
+  requestText?: string | null;
+  requestSource?: string | null;
+  executionPhase?: ExecutionPhase;
   targetBranch: string | null;
   worktreePath: string;
   runBranch: string;
   startBaselineSha: string;
-  initialPrompt: string;
+  initialPrompt?: string | null;
   agent?: AgentKind;
   model?: string | null;
   effort?: string | null;
+  roleModels?: RoleModelConfig | null;
 }
 
 export interface RecordAttemptInput {
@@ -199,6 +223,7 @@ export interface RecordVerificationInput {
 export interface PrepareJevCallInput {
   callId: string;
   runId: string;
+  role?: DecisionCallRole;
   sourceAttemptId: string | null;
   parentCallId: string | null;
   trigger: string;
@@ -214,6 +239,8 @@ export interface RecordJevDecisionInput {
   lastJevReport: Record<string, unknown>;
   restoreAction: RestoreAction;
   restoredToSha: string | null;
+  usage?: WorkerUsage | null;
+  clearPendingAdvisor?: boolean;
 }
 
 type SqlRow = Record<string, unknown>;
@@ -253,6 +280,8 @@ export class RunStore {
     const v = Number((this.db.prepare('PRAGMA user_version').get() as SqlRow).user_version ?? 0);
     if (v < 1) this.migrate0to1();
     if (v < 2) this.migrate1to2();
+    if (v < 3) this.migrate2to3();
+    if (v < 4) this.migrate3to4();
   }
 
   private migrate0to1(): void {
@@ -465,6 +494,66 @@ export class RunStore {
     }
   }
 
+  private migrate2to3(): void {
+    this.runTransaction(() => {
+      const runCols = new Set(
+        (this.db.prepare('PRAGMA table_info(runs)').all() as SqlRow[]).map((c) => String(c.name)),
+      );
+      if (!runCols.has('request_text')) {
+        this.db.exec('ALTER TABLE runs ADD COLUMN request_text TEXT');
+      }
+      if (!runCols.has('request_source')) {
+        this.db.exec('ALTER TABLE runs ADD COLUMN request_source TEXT');
+      }
+      if (!runCols.has('draft_contract_json')) {
+        this.db.exec('ALTER TABLE runs ADD COLUMN draft_contract_json TEXT');
+      }
+      const callCols = new Set(
+        (this.db.prepare('PRAGMA table_info(decision_calls)').all() as SqlRow[]).map((c) => String(c.name)),
+      );
+      if (!callCols.has('report_text')) {
+        this.db.exec('ALTER TABLE decision_calls ADD COLUMN report_text TEXT');
+      }
+      const fkIssues = this.db.prepare('PRAGMA foreign_key_check').all() as SqlRow[];
+      if (fkIssues.length > 0) {
+        throw new Error(`migration_v3_fk_violation:${JSON.stringify(fkIssues[0])}`);
+      }
+      this.db.exec('PRAGMA user_version = 3');
+    });
+  }
+
+  private migrate3to4(): void {
+    this.runTransaction(() => {
+      const runCols = new Set(
+        (this.db.prepare('PRAGMA table_info(runs)').all() as SqlRow[]).map((c) => String(c.name)),
+      );
+      if (!runCols.has('role_models_json')) {
+        this.db.exec('ALTER TABLE runs ADD COLUMN role_models_json TEXT');
+      }
+      if (!runCols.has('pending_advisor_question')) {
+        this.db.exec('ALTER TABLE runs ADD COLUMN pending_advisor_question TEXT');
+      }
+      if (!runCols.has('pending_advisor_parent_call_id')) {
+        this.db.exec('ALTER TABLE runs ADD COLUMN pending_advisor_parent_call_id TEXT');
+      }
+      const callCols = new Set(
+        (this.db.prepare('PRAGMA table_info(decision_calls)').all() as SqlRow[]).map((c) => String(c.name)),
+      );
+      if (!callCols.has('role')) {
+        this.db.exec("ALTER TABLE decision_calls ADD COLUMN role TEXT NOT NULL DEFAULT 'jev'");
+        this.db.exec("UPDATE decision_calls SET role = 'investigation' WHERE kind = 'investigation'");
+      }
+      if (!callCols.has('usage_json')) {
+        this.db.exec('ALTER TABLE decision_calls ADD COLUMN usage_json TEXT');
+      }
+      const fkIssues = this.db.prepare('PRAGMA foreign_key_check').all() as SqlRow[];
+      if (fkIssues.length > 0) {
+        throw new Error(`migration_v4_fk_violation:${JSON.stringify(fkIssues[0])}`);
+      }
+      this.db.exec('PRAGMA user_version = 4');
+    });
+  }
+
   private runTransaction<T>(fn: () => T): T {
     this.db.exec('BEGIN IMMEDIATE');
     try {
@@ -483,54 +572,65 @@ export class RunStore {
 
   createRun(input: CreateRunInput): RunSnapshot {
     const timestamp = nowIso();
-    const firstSliceId = input.contract.slices[0]?.sliceId ?? null;
+    const executionPhase: ExecutionPhase = input.executionPhase
+      ?? (input.contract ? 'slice_execution' : 'preparation');
+    const activeContract = executionPhase === 'preparation' ? null : (input.contract ?? null);
+    const firstSliceId = activeContract?.slices[0]?.sliceId ?? null;
 
     this.runTransaction(() => {
       this.db.prepare(`
         INSERT INTO runs (
-          run_id, repo_root, contract_dir, contract_json, target_branch,
+          run_id, repo_root, contract_dir, contract_json, draft_contract_json,
+          request_text, request_source, target_branch,
           worktree_path, run_branch, start_baseline_sha, verified_checkpoint_sha,
           final_commit_sha, landed, land_reason, execution_phase, in_flight_attempt_id,
           needs_jev_on_resume, last_jev_report_json, total_model_calls,
-          agent, model, effort, active_slice_id, active_thread_id, status,
+          agent, model, effort, role_models_json, active_slice_id, active_thread_id, status,
           halt_reason, pending_prompt, conditional_notes_json,
           created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, 0, NULL, 'slice_execution', NULL, 0, NULL, 0, ?, ?, ?, ?, NULL, 'running', NULL, ?, '[]', ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, 0, NULL, ?, NULL, 0, NULL, 0, ?, ?, ?, ?, ?, NULL, 'running', NULL, ?, '[]', ?, ?)
       `).run(
         input.runId,
         input.repoRoot,
         input.contractDir,
-        JSON.stringify(input.contract),
+        activeContract ? JSON.stringify(activeContract) : null,
+        input.draftContract ? JSON.stringify(input.draftContract) : null,
+        input.requestText ?? null,
+        input.requestSource ?? null,
         input.targetBranch,
         input.worktreePath,
         input.runBranch,
         input.startBaselineSha,
+        executionPhase,
         input.agent ?? 'codex',
         input.model ?? null,
         input.effort ?? null,
+        input.roleModels ? JSON.stringify(input.roleModels) : null,
         firstSliceId,
-        input.initialPrompt,
+        input.initialPrompt ?? null,
         timestamp,
         timestamp,
       );
 
-      const insertSlice = this.db.prepare(`
-        INSERT INTO slices (
-          run_id, slice_id, sequence, title, independent_boundary,
-          status, model_calls, verified_commit_sha, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, 0, NULL, ?)
-      `);
+      if (activeContract) {
+        const insertSlice = this.db.prepare(`
+          INSERT INTO slices (
+            run_id, slice_id, sequence, title, independent_boundary,
+            status, model_calls, verified_commit_sha, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, 0, NULL, ?)
+        `);
 
-      for (const slice of input.contract.slices) {
-        insertSlice.run(
-          input.runId,
-          slice.sliceId,
-          slice.sequence,
-          slice.title,
-          slice.independentBoundary ? 1 : 0,
-          slice.sliceId === firstSliceId ? 'active' : 'pending',
-          timestamp,
-        );
+        for (const slice of activeContract.slices) {
+          insertSlice.run(
+            input.runId,
+            slice.sliceId,
+            slice.sequence,
+            slice.title,
+            slice.independentBoundary ? 1 : 0,
+            slice.sliceId === firstSliceId ? 'active' : 'pending',
+            timestamp,
+          );
+        }
       }
     });
 
@@ -608,17 +708,146 @@ export class RunStore {
 
   prepareJevCall(input: PrepareJevCallInput): void {
     const ts = nowIso();
+    const role: DecisionCallRole = input.role ?? 'jev';
     this.db.prepare(
-      'INSERT INTO decision_calls (call_id,run_id,kind,source_attempt_id,parent_call_id,' +
-      'trigger,model,effort,created_at) VALUES (?,?,\'jev\',?,?,?,?,?,?)'
+      'INSERT INTO decision_calls (call_id,run_id,kind,role,source_attempt_id,parent_call_id,' +
+      'trigger,model,effort,created_at) VALUES (?,?,\'jev\',?,?,?,?,?,?,?)'
+    ).run(input.callId, input.runId, role, input.sourceAttemptId, input.parentCallId,
+      input.trigger, input.model, input.effort, ts);
+  }
+
+  prepareInvestigationCall(input: PrepareJevCallInput): void {
+    const ts = nowIso();
+    this.db.prepare(
+      'INSERT INTO decision_calls (call_id,run_id,kind,role,source_attempt_id,parent_call_id,' +
+      'trigger,model,effort,created_at) VALUES (?,?,\'investigation\',\'investigation\',?,?,?,?,?,?)'
     ).run(input.callId, input.runId, input.sourceAttemptId, input.parentCallId,
       input.trigger, input.model, input.effort, ts);
   }
 
-  finishJevCallError(callId: string, errorMessage: string): void {
+  finishInvestigationCall(input: {
+    callId: string;
+    reportText: string | null;
+    errorMessage?: string | null;
+    usage?: WorkerUsage | null;
+  }): void {
     this.db.prepare(
-      'UPDATE decision_calls SET error_message = ? WHERE call_id = ?'
-    ).run(errorMessage, callId);
+      'UPDATE decision_calls SET report_text = ?, error_message = ?, usage_json = ? WHERE call_id = ?'
+    ).run(input.reportText, input.errorMessage ?? null, input.usage ? JSON.stringify(input.usage) : null, input.callId);
+  }
+
+  private mapDecisionCallRow(row: SqlRow): DecisionCallRecord {
+    const kind = String(row.kind);
+    const defaultRole: DecisionCallRole = kind === 'investigation' ? 'investigation' : 'jev';
+    return {
+      callId: String(row.call_id),
+      runId: String(row.run_id),
+      kind,
+      role: (strOrNull(row.role) ?? defaultRole) as DecisionCallRole,
+      sourceAttemptId: strOrNull(row.source_attempt_id),
+      parentCallId: strOrNull(row.parent_call_id),
+      trigger: String(row.trigger),
+      model: strOrNull(row.model),
+      effort: strOrNull(row.effort),
+      decisionJson: parseJson<Record<string, unknown> | null>(row.decision_json, null),
+      reportText: strOrNull(row.report_text),
+      usage: parseJson<WorkerUsage | null>(row.usage_json, null),
+      errorMessage: strOrNull(row.error_message),
+      createdAt: String(row.created_at),
+    };
+  }
+
+  listDecisionCalls(runId: string): DecisionCallRecord[] {
+    const rows = this.db.prepare(
+      'SELECT * FROM decision_calls WHERE run_id = ? ORDER BY rowid ASC'
+    ).all(runId) as SqlRow[];
+    return rows.map((row) => this.mapDecisionCallRow(row));
+  }
+
+  listInvestigationCalls(runId: string): DecisionCallRecord[] {
+    const rows = this.db.prepare(
+      "SELECT * FROM decision_calls WHERE run_id = ? AND kind = 'investigation' ORDER BY rowid ASC"
+    ).all(runId) as SqlRow[];
+    return rows.map((row) => this.mapDecisionCallRow(row));
+  }
+
+  listClarificationQuestions(runId: string): ClarificationQuestionRecord[] {
+    const rows = this.db.prepare(
+      'SELECT * FROM clarification_questions WHERE run_id = ? ORDER BY rowid ASC'
+    ).all(runId) as SqlRow[];
+    return rows.map((row) => this.mapClarificationRow(row));
+  }
+
+  /**
+   * Atomically activates a preparation run's finalized contract, registers slices,
+   * records the `begin_execution` decision, and transitions to `slice_execution`.
+   */
+  activatePreparationContract(input: {
+    runId: string;
+    contract: TaskContract;
+    callId: string;
+    decision: Record<string, unknown>;
+    lastJevReport: Record<string, unknown>;
+    initialPrompt: string;
+    usage?: WorkerUsage | null;
+    clearPendingAdvisor?: boolean;
+  }): void {
+    const ts = nowIso();
+    const firstSliceId = input.contract.slices[0]?.sliceId ?? null;
+    if (!firstSliceId) {
+      throw new Error('task_contract_slices_required');
+    }
+    this.runTransaction(() => {
+      this.closeJevCallWithDecision({
+        callId: input.callId,
+        runId: input.runId,
+        sourceAttemptId: null,
+        decision: input.decision,
+        lastJevReport: input.lastJevReport,
+        restoreAction: 'none',
+        restoredToSha: null,
+        usage: input.usage ?? null,
+        clearPendingAdvisor: input.clearPendingAdvisor === true,
+      }, ts);
+
+      this.db.prepare(`
+        UPDATE runs
+        SET contract_json = ?, execution_phase = 'slice_execution',
+            active_slice_id = ?, pending_prompt = ?, status = 'running',
+            halt_reason = NULL, updated_at = ?
+        WHERE run_id = ?
+      `).run(
+        JSON.stringify(input.contract),
+        firstSliceId,
+        input.initialPrompt,
+        ts,
+        input.runId,
+      );
+
+      const insertSlice = this.db.prepare(`
+        INSERT INTO slices (
+          run_id, slice_id, sequence, title, independent_boundary,
+          status, model_calls, verified_commit_sha, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, 0, NULL, ?)
+      `);
+      for (const slice of input.contract.slices) {
+        insertSlice.run(
+          input.runId,
+          slice.sliceId,
+          slice.sequence,
+          slice.title,
+          slice.independentBoundary ? 1 : 0,
+          slice.sliceId === firstSliceId ? 'active' : 'pending',
+          ts,
+        );
+      }
+    });
+  }
+
+  finishJevCallError(callId: string, errorMessage: string, usage?: WorkerUsage | null): void {
+    this.db.prepare(
+      'UPDATE decision_calls SET error_message = ?, usage_json = COALESCE(?, usage_json) WHERE call_id = ?'
+    ).run(errorMessage, usage ? JSON.stringify(usage) : null, callId);
   }
 
   recordJevDecision(input: RecordJevDecisionInput): void {
@@ -631,16 +860,41 @@ export class RunStore {
   /** Single write path for closing a prepared call with its decision. Callers own the transaction. */
   private closeJevCallWithDecision(input: RecordJevDecisionInput, ts: string): void {
     this.db.prepare(
-      'UPDATE decision_calls SET decision_json = ? WHERE call_id = ?'
-    ).run(JSON.stringify(input.decision), input.callId);
-    this.db.prepare(
-      'UPDATE runs SET last_jev_report_json = ?, needs_jev_on_resume = 0, updated_at = ? WHERE run_id = ?'
-    ).run(JSON.stringify(input.lastJevReport), ts, input.runId);
+      'UPDATE decision_calls SET decision_json = ?, usage_json = COALESCE(?, usage_json) WHERE call_id = ?'
+    ).run(
+      JSON.stringify(input.decision),
+      input.usage ? JSON.stringify(input.usage) : null,
+      input.callId,
+    );
+    if (input.clearPendingAdvisor === true) {
+      this.db.prepare(
+        'UPDATE runs SET last_jev_report_json = ?, needs_jev_on_resume = 0, pending_advisor_question = NULL, pending_advisor_parent_call_id = NULL, updated_at = ? WHERE run_id = ?'
+      ).run(JSON.stringify(input.lastJevReport), ts, input.runId);
+    } else {
+      this.db.prepare(
+        'UPDATE runs SET last_jev_report_json = ?, needs_jev_on_resume = 0, updated_at = ? WHERE run_id = ?'
+      ).run(JSON.stringify(input.lastJevReport), ts, input.runId);
+    }
     if (input.sourceAttemptId) {
       this.db.prepare(
         'UPDATE attempts SET restore_action = ?, restored_to_sha = ? WHERE attempt_id = ?'
       ).run(input.restoreAction, input.restoredToSha, input.sourceAttemptId);
     }
+  }
+
+  /**
+   * One transaction for `consult_advisor`: close base Jev's call, record the pending
+   * advisor question/parent link, and set `needs_jev_on_resume = 1` so any interruption
+   * resumes directly at the advisor call.
+   */
+  recordConsultAdvisorDecision(input: RecordJevDecisionInput & { question: string }): void {
+    const ts = nowIso();
+    this.runTransaction(() => {
+      this.closeJevCallWithDecision({ ...input, clearPendingAdvisor: false }, ts);
+      this.db.prepare(
+        'UPDATE runs SET pending_advisor_question = ?, pending_advisor_parent_call_id = ?, needs_jev_on_resume = 1, updated_at = ? WHERE run_id = ?'
+      ).run(input.question, input.callId, ts, input.runId);
+    });
   }
 
   recordVerifications(records: readonly RecordVerificationInput[]): void {
@@ -734,12 +988,16 @@ export class RunStore {
     landReason?: string | null;
     model?: string | null;
     effort?: string | null;
+    roleModels?: RoleModelConfig | null;
+    pendingAdvisorQuestion?: string | null;
+    pendingAdvisorParentCallId?: string | null;
     conditionalNotes?: ConditionalNote[];
   }): void {
     const current = this.getRun(input.runId);
     if (!current) throw new Error(`run_not_found:${input.runId}`);
     const timestamp = nowIso();
     const lastJevReport = input.lastJevReport !== undefined ? input.lastJevReport : current.lastJevReport;
+    const roleModels = input.roleModels !== undefined ? input.roleModels : current.roleModels;
     this.db.prepare(`
       UPDATE runs
       SET status = ?,
@@ -756,6 +1014,9 @@ export class RunStore {
           land_reason = ?,
           model = ?,
           effort = ?,
+          role_models_json = ?,
+          pending_advisor_question = ?,
+          pending_advisor_parent_call_id = ?,
           conditional_notes_json = ?,
           updated_at = ?
       WHERE run_id = ?
@@ -774,6 +1035,9 @@ export class RunStore {
       input.landReason !== undefined ? input.landReason : current.landReason,
       input.model !== undefined ? input.model : current.model,
       input.effort !== undefined ? input.effort : current.effort,
+      roleModels ? JSON.stringify(roleModels) : null,
+      input.pendingAdvisorQuestion !== undefined ? input.pendingAdvisorQuestion : current.pendingAdvisorQuestion,
+      input.pendingAdvisorParentCallId !== undefined ? input.pendingAdvisorParentCallId : current.pendingAdvisorParentCallId,
       JSON.stringify(input.conditionalNotes ?? current.conditionalNotes),
       timestamp,
       input.runId,
@@ -937,11 +1201,18 @@ export class RunStore {
     if (row.contract_json !== null && row.contract_json !== undefined) {
       contract = JSON.parse(String(row.contract_json)) as TaskContract;
     }
+    let draftContract: TaskContract | null = null;
+    if (row.draft_contract_json !== null && row.draft_contract_json !== undefined) {
+      draftContract = JSON.parse(String(row.draft_contract_json)) as TaskContract;
+    }
     return {
       runId: String(row.run_id),
       repoRoot: String(row.repo_root),
       contractDir: strOrNull(row.contract_dir),
       contract,
+      draftContract,
+      requestText: strOrNull(row.request_text),
+      requestSource: strOrNull(row.request_source),
       targetBranch: strOrNull(row.target_branch),
       worktreePath: String(row.worktree_path),
       runBranch: String(row.run_branch),
@@ -958,12 +1229,15 @@ export class RunStore {
       agent: (strOrNull(row.agent) ?? 'codex') as AgentKind,
       model: strOrNull(row.model),
       effort: strOrNull(row.effort),
+      roleModels: parseJson<RoleModelConfig | null>(row.role_models_json, null),
       activeSliceId: strOrNull(row.active_slice_id),
       activeThreadId: strOrNull(row.active_thread_id),
       status: String(row.status) as RunStatus,
       haltReason: strOrNull(row.halt_reason),
       pendingPrompt: strOrNull(row.pending_prompt),
       pendingQuestionId: strOrNull(row.pending_question_id),
+      pendingAdvisorQuestion: strOrNull(row.pending_advisor_question),
+      pendingAdvisorParentCallId: strOrNull(row.pending_advisor_parent_call_id),
       conditionalNotes: parseJson<ConditionalNote[]>(row.conditional_notes_json, []),
       createdAt: String(row.created_at),
       updatedAt: String(row.updated_at),

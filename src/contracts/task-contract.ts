@@ -88,7 +88,7 @@ const normalizeVerificationSpecs = (
         throw new Error(`verification_command_invalid:${contextLabel}[${idx}]`);
       }
       let timeoutMs = DEFAULT_CHECK_TIMEOUT_MS;
-      if (entry.timeoutMs !== undefined) {
+      if (entry.timeoutMs !== undefined && entry.timeoutMs !== null) {
         if (
           typeof entry.timeoutMs !== 'number'
           || !Number.isSafeInteger(entry.timeoutMs)
@@ -107,7 +107,7 @@ const normalizeVerificationSpecs = (
 };
 
 export function normalizeTaskContract(input: TaskContractInput): TaskContract {
-  const objective = input.objective.trim();
+  const objective = typeof input.objective === 'string' ? input.objective.trim() : '';
   if (!objective) {
     throw new Error('task_contract_objective_required');
   }
@@ -117,7 +117,7 @@ export function normalizeTaskContract(input: TaskContractInput): TaskContract {
 
   const seenIds = new Set<string>();
   const slices: SliceDefinition[] = input.slices.map((raw, index) => {
-    const sliceId = raw.sliceId.trim();
+    const sliceId = typeof raw.sliceId === 'string' ? raw.sliceId.trim() : '';
     if (!sliceId) {
       throw new Error(`task_contract_slice_id_missing:${index}`);
     }
@@ -125,6 +125,11 @@ export function normalizeTaskContract(input: TaskContractInput): TaskContract {
       throw new Error(`task_contract_duplicate_slice_id:${sliceId}`);
     }
     seenIds.add(sliceId);
+
+    const sliceObjective = typeof raw.objective === 'string' ? raw.objective.trim() : '';
+    if (!sliceObjective) {
+      throw new Error(`task_contract_slice_objective_required:${sliceId}`);
+    }
 
     const verificationCommands = normalizeVerificationSpecs(
       raw.verificationCommands,
@@ -138,8 +143,8 @@ export function normalizeTaskContract(input: TaskContractInput): TaskContract {
     return {
       sliceId,
       sequence: raw.sequence ?? index + 1,
-      title: (raw.title ?? sliceId).trim(),
-      objective: raw.objective.trim(),
+      title: (typeof raw.title === 'string' ? raw.title.trim() : '') || sliceId,
+      objective: sliceObjective,
       targetPaths: (raw.targetPaths ?? []).map((item) => item.trim()).filter(Boolean),
       independentBoundary: raw.independentBoundary === true,
       skipVerification,
@@ -148,10 +153,11 @@ export function normalizeTaskContract(input: TaskContractInput): TaskContract {
   });
 
   const finalGateCommands = normalizeVerificationSpecs(input.finalGateCommands, 'finalGate');
+  const hasFinalGateCommands = input.finalGateCommands !== undefined && input.finalGateCommands !== null;
   const finalGateSkipVerification = input.finalGateSkipVerification === true
-    || (input.finalGateCommands === undefined && input.finalGateSkipVerification !== false);
+    || (!hasFinalGateCommands && input.finalGateSkipVerification !== false);
   // A final gate counts as declared when commands are supplied or skipping is explicitly declined.
-  const finalGateDeclared = input.finalGateCommands !== undefined
+  const finalGateDeclared = hasFinalGateCommands
     || input.finalGateSkipVerification === false;
   if (
     finalGateDeclared
@@ -167,7 +173,7 @@ export function normalizeTaskContract(input: TaskContractInput): TaskContract {
   const projectSotPaths = (input.projectSotPaths ?? []).map((item) => item.trim()).filter(Boolean);
 
   return {
-    taskId: (input.taskId ?? 'task-v2').trim(),
+    taskId: (typeof input.taskId === 'string' ? input.taskId.trim() : '') || 'task-v2',
     objective,
     acceptanceCriteria: (input.acceptanceCriteria ?? []).map((item) => item.trim()).filter(Boolean),
     constraints: (input.constraints ?? []).map((item) => item.trim()).filter(Boolean),

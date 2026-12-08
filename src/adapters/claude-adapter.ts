@@ -154,6 +154,7 @@ export class ClaudeWorkerAdapter implements WorkerAdapter, ReadOnlyStructuredRun
       status: raw.status,
       rawText: raw.finalMessageText,
       error: raw.executionError,
+      usage: raw.usage,
     };
   }
 

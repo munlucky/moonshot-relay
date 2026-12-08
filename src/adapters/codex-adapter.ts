@@ -71,6 +71,7 @@ export interface StructuredReadOnlyTurnOutcome {
   status: WorkerTurnStatus;
   rawText: string | null;
   error: WorkerExecutionError | null;
+  usage?: WorkerUsage | null;
 }
 
 export interface ReadOnlyStructuredRunner {
@@ -408,6 +409,7 @@ export class CodexWorkerAdapter implements WorkerAdapter, ReadOnlyStructuredRunn
       status: raw.status,
       rawText: raw.finalMessageText,
       error: raw.executionError,
+      usage: raw.usage,
     };
   }
 

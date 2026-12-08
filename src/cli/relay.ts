@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { readFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -10,14 +11,20 @@ import type { BudgetPolicy, RetryPolicy, SessionTransitionPolicy } from '../cont
 import { loadTaskContractFromDir } from '../contracts/task-contract.js';
 import type { WorkerAdapter } from '../contracts/worker-contract.js';
 import type { FactCollector } from '../core/fact-collector.js';
-import { CodexJevJudge, type JevJudge } from '../core/jev-judge.js';
+import {
+  CodexInvestigationRunner,
+  CodexJevJudge,
+  type InvestigationRunner,
+  type JevJudge,
+} from '../core/jev-judge.js';
 import { LoopRunner } from '../core/loop-runner.js';
-import { RunStore, type AgentKind } from '../storage/run-store.js';
+import { RunStore, type AgentKind, type RoleModelConfig } from '../storage/run-store.js';
 import { removeRunWorktree } from '../workspace/run-worktree.js';
 
 export interface RelayCliDeps {
   adapter?: WorkerAdapter;
   jevJudge?: JevJudge;
+  investigationRunner?: InvestigationRunner;
   factCollector?: FactCollector;
   budget?: Partial<BudgetPolicy>;
   retryPolicy?: RetryPolicy;
@@ -83,12 +90,32 @@ const createAdapterPair = (
   return { adapter, runner: adapter };
 };
 
+const parseRoleModelsFromArgs = (args: readonly string[]): RoleModelConfig | undefined => {
+  const workerModel = getArgValue(args, '--worker-model');
+  const workerEffort = getArgValue(args, '--worker-effort');
+  const jevModel = getArgValue(args, '--jev-model');
+  const jevEffort = getArgValue(args, '--jev-effort');
+  const advisorModel = getArgValue(args, '--advisor-model');
+  const advisorEffort = getArgValue(args, '--advisor-effort');
+  if (!workerModel && !workerEffort && !jevModel && !jevEffort && !advisorModel && !advisorEffort) {
+    return undefined;
+  }
+  return {
+    ...(workerModel ? { workerModel } : {}),
+    ...(workerEffort ? { workerEffort } : {}),
+    ...(jevModel ? { jevModel } : {}),
+    ...(jevEffort ? { jevEffort } : {}),
+    ...(advisorModel ? { advisorModel } : {}),
+    ...(advisorEffort ? { advisorEffort } : {}),
+  };
+};
+
 const usageText = (): string => [
   'relay <command> [options]',
   '',
   'Commands:',
-  '  run     --repo <dir> --contract <dir> [--state-dir <dir>] [--run-id <id>] [--agent <codex|claude|agy|qwen|ade>] [--base-ref <ref>] [--model <id>] [--effort <level>] [--land] [--target-branch <branch>] [--json]',
-  '  resume  --run-id <id> [--state-dir <dir>] [--answer <text>] [--confirm-settled] [--model <id>] [--effort <level>] [--land] [--json]',
+  '  run     --repo <dir> (--contract <dir> | --request-file <file>) [--state-dir <dir>] [--run-id <id>] [--agent <codex|claude|agy|qwen|ade>] [--base-ref <ref>] [--model <id>] [--effort <level>] [--worker-model <id>] [--worker-effort <level>] [--jev-model <id>] [--jev-effort <level>] [--advisor-model <id>] [--advisor-effort <level>] [--land] [--target-branch <branch>] [--json]',
+  '  resume  --run-id <id> [--state-dir <dir>] [--answer <text>] [--confirm-settled] [--model <id>] [--effort <level>] [--worker-model <id>] [--worker-effort <level>] [--jev-model <id>] [--jev-effort <level>] [--advisor-model <id>] [--advisor-effort <level>] [--land] [--json]',
   '  status  [--run-id <id>] [--state-dir <dir>] [--json]',
   '  clean   --run-id <id> [--state-dir <dir>] [--json]',
 ].join('\n');
@@ -134,6 +161,7 @@ export async function runRelayCli(
           agent: snapshot.run.agent,
           model: snapshot.run.model,
           effort: snapshot.run.effort,
+          roleModels: snapshot.run.roleModels,
           startBaselineSha: snapshot.run.startBaselineSha,
           verifiedCheckpointSha: snapshot.run.verifiedCheckpointSha,
           finalCommitSha: snapshot.run.finalCommitSha,
@@ -141,6 +169,17 @@ export async function runRelayCli(
           landReason: snapshot.run.landReason,
           worktreePath: snapshot.run.worktreePath,
           attempts: snapshot.attempts.length,
+          decisionCalls: store.listDecisionCalls(runId).map((c) => ({
+            callId: c.callId,
+            kind: c.kind,
+            role: c.role,
+            model: c.model,
+            effort: c.effort,
+            trigger: c.trigger,
+            parentCallId: c.parentCallId,
+            usage: c.usage,
+            errorMessage: c.errorMessage,
+          })),
           lastJevReport: snapshot.run.lastJevReport,
           slices: snapshot.slices.map((s) => ({
             sliceId: s.sliceId,
@@ -199,13 +238,18 @@ export async function runRelayCli(
     const buildRunnerForAgent = (agent: AgentKind): LoopRunner => {
       const pair = deps.adapter ? null : createAdapterPair(agent, env);
       const adapter = deps.adapter ?? pair!.adapter;
-      const jevJudge = deps.jevJudge
-        ?? new CodexJevJudge({ runner: pair?.runner ?? createAdapterPair(agent, env).runner });
+      const readOnlyRunner = pair?.runner ?? (
+        (!deps.jevJudge || !deps.investigationRunner) ? createAdapterPair(agent, env).runner : null
+      );
+      const jevJudge = deps.jevJudge ?? new CodexJevJudge({ runner: readOnlyRunner! });
+      const investigationRunner = deps.investigationRunner
+        ?? (readOnlyRunner ? new CodexInvestigationRunner({ runner: readOnlyRunner }) : undefined);
 
       return new LoopRunner({
         store,
         adapter,
         jevJudge,
+        ...(investigationRunner ? { investigationRunner } : {}),
         ...(deps.factCollector ? { factCollector: deps.factCollector } : {}),
         ...(deps.budget ? { budget: deps.budget } : {}),
         ...(deps.retryPolicy ? { retryPolicy: deps.retryPolicy } : {}),
@@ -216,8 +260,9 @@ export async function runRelayCli(
     if (command === 'run') {
       const repoRoot = getArgValue(argv, '--repo');
       const contractDir = getArgValue(argv, '--contract');
-      if (!repoRoot || !contractDir) {
-        emitError('Missing required flags: --repo <dir> --contract <dir>');
+      const requestFile = getArgValue(argv, '--request-file');
+      if (!repoRoot || (!contractDir && !requestFile)) {
+        emitError('Missing required flags: --repo <dir> and at least one of --contract <dir> or --request-file <file>');
         return { exitCode: 1 };
       }
       const rawAgent = getArgValue(argv, '--agent');
@@ -227,17 +272,26 @@ export async function runRelayCli(
         return { exitCode: 1 };
       }
       const runner = buildRunnerForAgent(agent);
-      const contract = await loadTaskContractFromDir(path.resolve(contractDir));
+      const resolvedContractDir = contractDir ? path.resolve(contractDir) : null;
+      const contract = resolvedContractDir ? await loadTaskContractFromDir(resolvedContractDir) : null;
+      const resolvedRequestFile = requestFile ? path.resolve(requestFile) : null;
+      const requestText = resolvedRequestFile ? (await readFile(resolvedRequestFile, 'utf8')).trim() : null;
+      if (resolvedRequestFile && !requestText) {
+        emitError(`Request file is empty: ${resolvedRequestFile}`);
+        return { exitCode: 1 };
+      }
       const runId = getArgValue(argv, '--run-id');
       const baseRef = getArgValue(argv, '--base-ref');
       const model = getArgValue(argv, '--model');
       const effort = getArgValue(argv, '--effort');
+      const roleModels = parseRoleModelsFromArgs(argv);
       const targetBranch = getArgValue(argv, '--target-branch');
       const landRequested = argv.includes('--land');
       const result = await runner.startRun({
         repoRoot: path.resolve(repoRoot),
         contract,
-        contractDir: path.resolve(contractDir),
+        contractDir: resolvedContractDir,
+        ...(requestText ? { requestText, requestSource: resolvedRequestFile, prepareBeforeExecution: true } : {}),
         worktreesRoot,
         landToTargetBranch: landRequested,
         agent,
@@ -245,6 +299,7 @@ export async function runRelayCli(
         ...(baseRef ? { baseRef } : {}),
         ...(model ? { model } : {}),
         ...(effort ? { effort } : {}),
+        ...(roleModels ? { roleModels } : {}),
         ...(targetBranch ? { targetBranch } : {}),
       });
       const output = {
@@ -281,6 +336,7 @@ export async function runRelayCli(
       const confirmSettled = argv.includes('--confirm-settled');
       const model = getArgValue(argv, '--model');
       const effort = getArgValue(argv, '--effort');
+      const roleModels = parseRoleModelsFromArgs(argv);
       const landRequested = argv.includes('--land');
       const result = await runner.resumeRun({
         runId,
@@ -289,6 +345,7 @@ export async function runRelayCli(
         landToTargetBranch: landRequested,
         ...(model ? { model } : {}),
         ...(effort ? { effort } : {}),
+        ...(roleModels ? { roleModels } : {}),
       });
       const output = {
         runId: result.runId,
