@@ -295,6 +295,7 @@ export class QwenWorkerAdapter implements WorkerAdapter, ReadOnlyStructuredRunne
       status: raw.status,
       rawText: raw.finalMessageText,
       error: raw.executionError,
+      usage: raw.usage,
     };
   }
 

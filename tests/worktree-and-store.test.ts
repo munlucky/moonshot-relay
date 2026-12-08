@@ -374,7 +374,7 @@ test('RunStore migration: idempotent — runs only once on restart', async (t) =
   const checkDb = new DatabaseSync(dbPath);
   const row = checkDb.prepare('PRAGMA user_version').get() as Record<string, unknown>;
   checkDb.close();
-  assert.equal(Number(row.user_version), 2, 'user_version must be 2 after first open');
+  assert.equal(Number(row.user_version), 4, 'user_version must be 4 after first open');
 });
 
 test('RunStore: mapRunRow distinguishes null contract from parse error', async (t) => {
@@ -829,4 +829,60 @@ test('ModelGateway: budget_exceeded before callback — no decision_calls row cr
   db.close();
 
   assert.equal(Number(row.cnt), 0, 'no decision_calls row must exist when budget blocked the call');
+});
+
+test('RunStore migration: v2 -> v3 -> v4 preserves rows and backfills kind=investigation to role=investigation', async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'relay-mig-v2-v4-'));
+  const dbPath = path.join(dir, 'relay.sqlite');
+  t.after(async () => { await safeRm(dir); });
+  const db = new DatabaseSync(dbPath);
+  const ts = new Date().toISOString();
+  db.exec(`
+    PRAGMA foreign_keys = ON;
+    CREATE TABLE runs (
+      run_id TEXT PRIMARY KEY, repo_root TEXT NOT NULL, contract_dir TEXT,
+      contract_json TEXT, target_branch TEXT, worktree_path TEXT NOT NULL,
+      run_branch TEXT NOT NULL, start_baseline_sha TEXT NOT NULL,
+      verified_checkpoint_sha TEXT, final_commit_sha TEXT,
+      landed INTEGER NOT NULL DEFAULT 0, land_reason TEXT,
+      execution_phase TEXT NOT NULL DEFAULT 'slice_execution', in_flight_attempt_id TEXT,
+      needs_jev_on_resume INTEGER NOT NULL DEFAULT 0, last_jev_report_json TEXT,
+      total_model_calls INTEGER NOT NULL DEFAULT 0, agent TEXT NOT NULL DEFAULT 'codex',
+      model TEXT, effort TEXT, active_slice_id TEXT, active_thread_id TEXT,
+      status TEXT NOT NULL, halt_reason TEXT, pending_prompt TEXT,
+      pending_question_id TEXT, conditional_notes_json TEXT NOT NULL DEFAULT '[]',
+      created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+    );
+    CREATE TABLE decision_calls (
+      call_id TEXT PRIMARY KEY, run_id TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'jev',
+      source_attempt_id TEXT, parent_call_id TEXT, trigger TEXT NOT NULL,
+      model TEXT, effort TEXT, decision_json TEXT, error_message TEXT,
+      created_at TEXT NOT NULL,
+      FOREIGN KEY (run_id) REFERENCES runs(run_id) ON DELETE CASCADE
+    );
+    INSERT INTO runs (run_id,repo_root,worktree_path,run_branch,start_baseline_sha,status,created_at,updated_at)
+    VALUES ('run-v2','/repo','/wt','br','sha1','running','${ts}','${ts}');
+    INSERT INTO decision_calls (call_id,run_id,kind,trigger,created_at)
+    VALUES ('c-jev','run-v2','jev','slice_transition','${ts}'),
+           ('c-inv','run-v2','investigation','jev_investigate','${ts}');
+    PRAGMA user_version = 2;
+  `);
+  db.close();
+
+  const store = new RunStore(dbPath);
+  try {
+    const calls = store.listDecisionCalls('run-v2');
+    assert.equal(calls.length, 2);
+    assert.equal(calls.find((c) => c.callId === 'c-jev')?.role, 'jev');
+    assert.equal(calls.find((c) => c.callId === 'c-inv')?.role, 'investigation');
+  } finally {
+    store.close();
+  }
+
+  const checkDb = new DatabaseSync(dbPath);
+  const v = Number((checkDb.prepare('PRAGMA user_version').get() as Record<string, unknown>).user_version);
+  const fk = checkDb.prepare('PRAGMA foreign_key_check').all();
+  checkDb.close();
+  assert.equal(v, 4);
+  assert.equal(fk.length, 0);
 });

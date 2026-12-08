@@ -9,9 +9,18 @@ import {
   type SessionTransitionPolicy,
   type VerificationCheckSummary,
 } from '../contracts/policy.js';
-import type { SliceDefinition, TaskContract } from '../contracts/task-contract.js';
-import type { WorkerAdapter, WorkerExecutionError, WorkerSignal } from '../contracts/worker-contract.js';
-import { requireContract, type AgentKind, type RunSnapshot, type RunStatus, type RunStore } from '../storage/run-store.js';
+import { normalizeTaskContract, type SliceDefinition, type TaskContract } from '../contracts/task-contract.js';
+import type { WorkerAdapter, WorkerExecutionError, WorkerSignal, WorkerUsage } from '../contracts/worker-contract.js';
+import {
+  requireContract,
+  type AgentKind,
+  type DecisionCallRole,
+  type RoleModelConfig,
+  type RunRecord,
+  type RunSnapshot,
+  type RunStatus,
+  type RunStore,
+} from '../storage/run-store.js';
 import {
   createRunWorktree,
   landCommitToTargetBranch,
@@ -20,7 +29,12 @@ import {
   type RunWorktreeHandle,
 } from '../workspace/run-worktree.js';
 import { ShellFactCollector, type FactCollector } from './fact-collector.js';
-import type { JevDecision, JevJudge } from './jev-judge.js';
+import {
+  getAllowedJevActions,
+  type InvestigationRunner,
+  type JevDecision,
+  type JevJudge,
+} from './jev-judge.js';
 import { ModelGateway } from './model-gateway.js';
 import { renderRunContext, type RunContext } from './run-context.js';
 
@@ -28,6 +42,7 @@ export interface LoopRunnerOptions {
   store: RunStore;
   adapter: WorkerAdapter;
   jevJudge: JevJudge;
+  investigationRunner?: InvestigationRunner;
   factCollector?: FactCollector;
   budget?: Partial<BudgetPolicy>;
   retryPolicy?: RetryPolicy;
@@ -37,8 +52,11 @@ export interface LoopRunnerOptions {
 export interface StartRunInput {
   runId?: string;
   repoRoot: string;
-  contract: TaskContract;
+  contract?: TaskContract | null;
   contractDir?: string | null;
+  requestText?: string | null;
+  requestSource?: string | null;
+  prepareBeforeExecution?: boolean;
   worktreesRoot?: string;
   baseRef?: string;
   targetBranch?: string | null;
@@ -46,6 +64,7 @@ export interface StartRunInput {
   agent?: AgentKind;
   model?: string;
   effort?: string;
+  roleModels?: RoleModelConfig | null;
   signal?: AbortSignal;
   stopAfterWorkerTurns?: number;
 }
@@ -58,6 +77,7 @@ export interface ResumeRunInput {
   agent?: AgentKind;
   model?: string;
   effort?: string;
+  roleModels?: RoleModelConfig | null;
   signal?: AbortSignal;
   stopAfterWorkerTurns?: number;
 }
@@ -92,8 +112,55 @@ interface PendingJevRequest {
   rawWorkerMessage: string | null;
   contextTokens: number | null;
   independentBoundary?: boolean;
+  parentCallId?: string | null;
+  role?: 'jev' | 'advisor';
+  advisorQuestion?: string | null;
   directive: string;
 }
+
+const hasAdvisorConfigured = (roleModels: RoleModelConfig | null | undefined): boolean => Boolean(
+  roleModels?.advisorModel?.trim() || roleModels?.advisorEffort?.trim(),
+);
+
+const mergeRoleModels = (
+  base: RoleModelConfig | null | undefined,
+  override: RoleModelConfig | null | undefined,
+): RoleModelConfig | null => {
+  if (!base && !override) return null;
+  const merged: RoleModelConfig = {
+    ...(base ?? {}),
+    ...(override ?? {}),
+  };
+  const hasAny = Object.values(merged).some((v) => typeof v === 'string' && v.trim().length > 0);
+  return hasAny ? merged : null;
+};
+
+const resolveRoleModelConfig = (
+  run: Pick<RunRecord, 'model' | 'effort' | 'roleModels'>,
+  role: 'worker' | 'jev' | 'advisor',
+  fallbackModel: string | null | undefined,
+  fallbackEffort: string | null | undefined,
+): { model: string | null; effort: string | null } => {
+  const baseModel = fallbackModel ?? run.model ?? null;
+  const baseEffort = fallbackEffort ?? run.effort ?? null;
+  const rm = run.roleModels;
+  if (role === 'worker') {
+    return {
+      model: rm?.workerModel?.trim() || baseModel,
+      effort: rm?.workerEffort?.trim() || baseEffort,
+    };
+  }
+  if (role === 'advisor') {
+    return {
+      model: rm?.advisorModel?.trim() || rm?.jevModel?.trim() || baseModel,
+      effort: rm?.advisorEffort?.trim() || rm?.jevEffort?.trim() || baseEffort,
+    };
+  }
+  return {
+    model: rm?.jevModel?.trim() || baseModel,
+    effort: rm?.jevEffort?.trim() || baseEffort,
+  };
+};
 
 const completedSliceIdsOf = (snapshot: RunSnapshot): string[] => (
   snapshot.slices.filter((s) => s.status === 'completed').map((s) => s.sliceId)
@@ -180,6 +247,7 @@ export class LoopRunner {
   private readonly store: RunStore;
   private readonly adapter: WorkerAdapter;
   private readonly jevJudge: JevJudge;
+  private readonly investigationRunner: InvestigationRunner | null;
   private readonly factCollector: FactCollector;
   private readonly gateway: ModelGateway;
   private readonly retryPolicy: RetryPolicy;
@@ -189,6 +257,7 @@ export class LoopRunner {
     this.store = options.store;
     this.adapter = options.adapter;
     this.jevJudge = options.jevJudge;
+    this.investigationRunner = options.investigationRunner ?? null;
     this.factCollector = options.factCollector ?? new ShellFactCollector();
     this.gateway = new ModelGateway({
       store: options.store,
@@ -201,7 +270,79 @@ export class LoopRunner {
   async startRun(input: StartRunInput): Promise<LoopRunResult> {
     this.gateway.resetLoopWindow();
     const runId = input.runId?.trim() || `run-${crypto.randomUUID().slice(0, 8)}`;
-    const firstSlice = input.contract.slices[0];
+    const trimmedRequest = input.requestText?.trim() || null;
+    const startInPreparation = input.prepareBeforeExecution === true
+      || !input.contract
+      || trimmedRequest !== null;
+
+    if (startInPreparation) {
+      if (!trimmedRequest && !input.contract) {
+        throw new Error('preparation_input_required');
+      }
+      const worktree = await createRunWorktree({
+        repoRoot: input.repoRoot,
+        runId,
+        ...(input.worktreesRoot ? { worktreesRoot: input.worktreesRoot } : {}),
+        ...(input.baseRef ? { baseRef: input.baseRef } : {}),
+      });
+      const targetBranch = input.targetBranch !== undefined
+        ? input.targetBranch
+        : resolveCurrentBranchName(input.repoRoot);
+
+      this.store.createRun({
+        runId,
+        repoRoot: worktree.repoRoot,
+        contractDir: input.contractDir ?? null,
+        contract: null,
+        draftContract: input.contract ?? null,
+        requestText: trimmedRequest,
+        requestSource: input.requestSource ?? null,
+        executionPhase: 'preparation',
+        targetBranch,
+        worktreePath: worktree.worktreePath,
+        runBranch: worktree.runBranch,
+        startBaselineSha: worktree.startBaselineSha,
+        initialPrompt: null,
+        agent: input.agent ?? 'codex',
+        model: input.model ?? null,
+        effort: input.effort ?? null,
+        roleModels: mergeRoleModels(null, input.roleModels),
+      });
+
+      const initialPendingJev: PendingJevRequest = {
+        trigger: 'preparation_start',
+        slice: null,
+        attemptId: null,
+        attemptCommitSha: worktree.startBaselineSha,
+        changedPaths: worktree.getStatusChangedPaths(),
+        mutatedPaths: [],
+        verificationChecks: [],
+        executionError: null,
+        workerSignal: null,
+        rawWorkerMessage: null,
+        contextTokens: null,
+        directive: 'Evaluate the request and any draft contract against the repository. Use `investigate` if facts are missing, `ask_user` only for outcome-changing decisions lacking repo or user authority, `pause_blocked` if externally blocked, or `begin_execution` with the finalized TaskContract when ready to implement.',
+      };
+
+      return this.executeLoop({
+        runId,
+        worktree,
+        landToTargetBranch: input.landToTargetBranch === true,
+        initialPendingJev,
+        ...(input.model !== undefined ? { model: input.model } : {}),
+        ...(input.effort !== undefined ? { effort: input.effort } : {}),
+        ...(input.signal !== undefined ? { signal: input.signal } : {}),
+        ...(input.stopAfterWorkerTurns !== undefined
+          ? { stopAfterWorkerTurns: input.stopAfterWorkerTurns }
+          : {}),
+      });
+    }
+
+    const directContract = input.contract;
+    if (!directContract) {
+      throw new Error('task_contract_required');
+    }
+    const firstSlice = directContract.slices[0];
     if (!firstSlice) {
       throw new Error('task_contract_slices_required');
     }
@@ -218,8 +359,9 @@ export class LoopRunner {
       : resolveCurrentBranchName(input.repoRoot);
 
     const initialPrompt = renderRunContext({
+      executionPhase: 'slice_execution',
       target: 'worker',
-      contract: input.contract,
+      contract: directContract,
       activeSlice: firstSlice,
       completedSliceIds: [],
       startBaselineSha: worktree.startBaselineSha,
@@ -232,7 +374,8 @@ export class LoopRunner {
       runId,
       repoRoot: worktree.repoRoot,
       contractDir: input.contractDir ?? null,
-      contract: input.contract,
+      contract: directContract,
+      executionPhase: 'slice_execution',
       targetBranch,
       worktreePath: worktree.worktreePath,
       runBranch: worktree.runBranch,
@@ -241,6 +384,7 @@ export class LoopRunner {
       agent: input.agent ?? 'codex',
       model: input.model ?? null,
       effort: input.effort ?? null,
+      roleModels: mergeRoleModels(null, input.roleModels),
     });
 
     return this.executeLoop({
@@ -292,48 +436,61 @@ export class LoopRunner {
 
     const effectiveModel = input.model ?? run.model ?? undefined;
     const effectiveEffort = input.effort ?? run.effort ?? undefined;
-    if (input.model !== undefined || input.effort !== undefined) {
+    const effectiveRoleModels = mergeRoleModels(run.roleModels, input.roleModels);
+    if (input.model !== undefined || input.effort !== undefined || input.roleModels !== undefined) {
       this.store.updateRunState({
         runId: run.runId,
         model: effectiveModel ?? null,
         effort: effectiveEffort ?? null,
+        roleModels: effectiveRoleModels,
       });
     }
 
     // Unified settlement rule across live execution and resume (no OS process tracking):
+    const isPreparation = run.executionPhase === 'preparation';
     const isUnsettled = run.inFlightAttemptId !== null || run.status === 'halted_unsettled';
     const dirtyPaths = worktree.getStatusChangedPaths();
-    const activeSlice = findSlice(requireContract(run), run.activeSliceId)
-      ?? requireContract(run).slices[requireContract(run).slices.length - 1]
-      ?? null;
+    const activeSlice = isPreparation
+      ? null
+      : (findSlice(requireContract(run), run.activeSliceId)
+        ?? requireContract(run).slices[requireContract(run).slices.length - 1]
+        ?? null);
 
     if (isUnsettled && input.confirmSettled !== true) {
       // Unconfirmed settlement: block ALL writes/commits/resets and run read-only Jev inspection first.
-      const inspectionContext: RunContext = {
-        target: 'jev',
-        contract: requireContract(run),
-        activeSlice,
-        completedSliceIds: completedSliceIdsOf(initialSnapshot),
-        startBaselineSha: run.startBaselineSha,
-        verifiedCheckpointSha: run.verifiedCheckpointSha,
-        changedPaths: dirtyPaths,
+      const inspectionContext = this.buildJevContext(initialSnapshot, {
         trigger: 'unsettled_resume_inspection',
-        unsettledInfo: {
-          inFlightAttemptId: run.inFlightAttemptId,
-          haltReason: run.haltReason,
-          readOnlyInspectionOnly: true,
-        },
-        conditionalNotes: run.conditionalNotes,
+        slice: activeSlice,
+        attemptId: null,
+        attemptCommitSha: worktree.getHeadSha(),
+        changedPaths: dirtyPaths,
+        mutatedPaths: [],
+        verificationChecks: [],
+        executionError: null,
+        workerSignal: null,
+        rawWorkerMessage: null,
+        contextTokens: null,
         directive: 'Prior execution settlement is unconfirmed. Inspect the worktree read-only and report recommended next action without assuming the prior process has stopped.',
-      };
+      }, {
+        inFlightAttemptId: run.inFlightAttemptId,
+        haltReason: run.haltReason,
+        readOnlyInspectionOnly: true,
+      });
 
+      const inspectionModelCfg = resolveRoleModelConfig(
+        { ...run, roleModels: effectiveRoleModels },
+        'jev',
+        effectiveModel,
+        effectiveEffort,
+      );
       const judgeOutcome = await this.invokeJevWithRetry({
         runId: run.runId,
         sliceId: activeSlice?.sliceId ?? null,
         worktreePath: worktree.worktreePath,
         context: inspectionContext,
-        model: effectiveModel ?? null,
-        effort: effectiveEffort ?? null,
+        role: 'jev',
+        model: inspectionModelCfg.model,
+        effort: inspectionModelCfg.effort,
         sourceAttemptId: null,
         parentCallId: null,
         trigger: 'unsettled_resume_inspection',
@@ -353,6 +510,7 @@ export class LoopRunner {
           lastJevReport,
           restoreAction: 'none',
           restoredToSha: null,
+          usage: judgeOutcome.usage,
         });
       }
       this.store.updateRunState({
@@ -386,7 +544,7 @@ export class LoopRunner {
       changedPaths: string[];
     } | null = null;
 
-    if (dirtyPaths.length > 0) {
+    if (dirtyPaths.length > 0 && !isPreparation) {
       const attemptNumber = initialSnapshot.attempts.length + 1;
       const attemptId = `${run.runId}-attempt-${attemptNumber}`;
       const recoverySlice = activeSlice ?? requireContract(run).slices[0]!;
@@ -424,11 +582,13 @@ export class LoopRunner {
 
     // Current tree basis: the actual HEAD, joined to the attempt that recorded that commit.
     const currentTreeCommitSha = worktree.getHeadSha();
-    const currentChangedPaths = preserved?.changedPaths
-      ?? initialSnapshot.attempts.find(
-        (attempt) => attempt.facts.attemptCommitSha === currentTreeCommitSha,
-      )?.facts.changedPaths
-      ?? [];
+    const currentChangedPaths = isPreparation
+      ? dirtyPaths
+      : (preserved?.changedPaths
+        ?? initialSnapshot.attempts.find(
+          (attempt) => attempt.facts.attemptCommitSha === currentTreeCommitSha,
+        )?.facts.changedPaths
+        ?? []);
 
     // Facts of the attempt that caused the pause, selected only through explicit ledger
     // links: a Jev decision is recorded on the attempt Jev judged, so a decision-driven
@@ -458,6 +618,14 @@ export class LoopRunner {
         `The current worktree is at commit ${currentTreeCommitSha}; the execution and verification facts provided describe the earlier attempt ${pausingAttempt?.facts.attemptCommitSha}.`,
       ].join(' ')
       : null;
+
+    const advisorResumeFields = run.pendingAdvisorQuestion
+      ? {
+        role: 'advisor' as const,
+        advisorQuestion: run.pendingAdvisorQuestion,
+        parentCallId: run.pendingAdvisorParentCallId,
+      }
+      : {};
 
     if (run.status === 'paused_clarification') {
       const answer = input.clarificationAnswer?.trim();
@@ -494,19 +662,26 @@ export class LoopRunner {
         directive: [
           ...clarificationFact,
           ...(treeBasisFact ? ['', treeBasisFact] : []),
+          ...(isPreparation && dirtyPaths.length > 0
+            ? ['', `Preparation worktree has unrecorded changes (no preservation commit made without active slices): ${dirtyPaths.join(', ')}`]
+            : []),
           '',
-          isFinalGateAnswer
-            ? 'Clarification received during final acceptance review. Re-inspect the worktree against the Task SOT. Return approve_completion if satisfied, or continue_session / new_session / ask_user / pause_blocked if gaps remain.'
-            : 'Choose how to proceed (continue_session / new_session / ask_user / pause_blocked).',
+          isPreparation
+            ? 'Clarification received during preparation. Re-evaluate the request, investigation reports, and user answer, then choose `investigate`, `ask_user`, `pause_blocked`, or `begin_execution`.'
+            : isFinalGateAnswer
+              ? 'Clarification received during final acceptance review. Re-inspect the worktree against the Task SOT. Return approve_completion if satisfied, or continue_session / new_session / ask_user / pause_blocked if gaps remain.'
+              : 'Choose how to proceed (continue_session / new_session / investigate / ask_user / pause_blocked).',
         ].join('\n'),
       };
     } else if (
       run.status === 'paused_blocked'
       || run.status === 'paused_judge_unavailable'
       || run.needsJevOnResume
+      || (isUnsettled && input.confirmSettled === true && !preserved)
     ) {
       const isBlockedResume = run.status === 'paused_blocked';
       const isBudgetJevResume = run.status === 'halted_budget' && run.needsJevOnResume;
+      const isConfirmedSettlementResume = isUnsettled && input.confirmSettled === true && !preserved;
       const previousHaltFact = run.haltReason?.trim() || null;
       const previousBlockReason = previousHaltFact ?? 'unspecified_blocker';
       this.store.updateRunState({
@@ -514,20 +689,27 @@ export class LoopRunner {
         status: 'running',
         haltReason: null,
       });
-      const isFinalAcceptanceResume = run.executionPhase === 'final_gate';
-      // A halt after the answer arrived (judge unavailable, budget) must not drop the
-      // exchange: it stays the latest fact Jev judged on, so read it from the ledger here too.
+      const hasFinalAcceptanceForAttempt = pausingAttempt !== null
+        && this.store.listDecisionCalls(run.runId).some(
+          (c) => c.trigger === 'final_acceptance_review' && c.sourceAttemptId === pausingAttempt.attemptId,
+        );
+      const isFinalAcceptanceResume = run.executionPhase === 'final_gate'
+        && (!isConfirmedSettlementResume || hasFinalAcceptanceForAttempt);
+      // A halt after the answer arrived (judge unavailable, budget, unsettled investigation)
+      // must not drop the exchange: it stays the latest fact Jev judged on, so read it from the ledger here too.
       const answeredClarification = clarificationFactFrom(
         this.store.getLatestAnsweredClarification(run.runId),
       );
       pendingJev = {
         trigger: isFinalAcceptanceResume
           ? 'final_acceptance_review'
-          : isBlockedResume
-            ? 'resumed_from_blocked'
-            : isBudgetJevResume
-              ? 'resumed_after_budget_halt'
-              : 'resumed_judge_retry',
+          : isConfirmedSettlementResume
+            ? 'resumed_after_confirmed_settlement'
+            : isBlockedResume
+              ? 'resumed_from_blocked'
+              : isBudgetJevResume
+                ? 'resumed_after_budget_halt'
+                : 'resumed_judge_retry',
         slice: isFinalAcceptanceResume ? null : (preserved?.slice ?? activeSlice),
         attemptId: pausingAttempt?.attemptId ?? preserved?.attemptId ?? null,
         attemptCommitSha: currentTreeCommitSha,
@@ -538,6 +720,7 @@ export class LoopRunner {
         workerSignal: pausingAttempt?.signals.workerSignal ?? null,
         rawWorkerMessage: pausingAttempt?.signals.rawMessage ?? null,
         contextTokens: pausingAttempt?.facts.usage?.contextTokens ?? null,
+        ...advisorResumeFields,
         directive: [
           // This branch joins with spaces; keep the exchange on its own lines so the
           // answer's end stays unambiguous next to the following facts.
@@ -548,11 +731,17 @@ export class LoopRunner {
               ...(previousHaltFact ? [`Previous halt fact: "${previousHaltFact}".`] : []),
               'Resuming final acceptance review. Inspect the worktree read-only against the Task SOT (acceptance criteria, constraints, non-goals) and any Project Reference Docs. Return approve_completion if satisfied, or continue_session / new_session / ask_user / pause_blocked if gaps remain.',
             ]
-            : isBlockedResume
-              ? [`Run was previously paused with block reason: "${previousBlockReason}". Operator requested resume. Inspect the preserved worktree and current state, and choose the next action.`]
-              : isBudgetJevResume
-                ? ['Run previously halted on continuous-loop budget before Jev judgment. Operator requested resume. Inspect the preserved state and choose the next action.']
-                : ['A Jev judgment was pending when execution stopped, or a previous judgment failed. Operator requested resume. Inspect the preserved state and choose the next action.']),
+            : isConfirmedSettlementResume
+              ? [
+                dirtyPaths.length > 0
+                  ? `Operator confirmed prior execution settled with unrecorded worktree changes (${dirtyPaths.join(', ')}). Inspect the worktree and choose how to proceed.`
+                  : 'Operator confirmed prior execution settled with a clean worktree. Choose how to proceed.',
+              ]
+              : isBlockedResume
+                ? [`Run was previously paused with block reason: "${previousBlockReason}". Operator requested resume. Inspect the preserved worktree and current state, and choose the next action.`]
+                : isBudgetJevResume
+                  ? ['Run previously halted on continuous-loop budget before Jev judgment. Operator requested resume. Inspect the preserved state and choose the next action.']
+                  : ['A Jev judgment was pending when execution stopped, or a previous judgment failed. Operator requested resume. Inspect the preserved state and choose the next action.']),
         ].join(' '),
       };
     } else if (preserved) {
@@ -574,22 +763,8 @@ export class LoopRunner {
         workerSignal: pausingAttempt?.signals.workerSignal ?? null,
         rawWorkerMessage: pausingAttempt?.signals.rawMessage ?? null,
         contextTokens: pausingAttempt?.facts.usage?.contextTokens ?? null,
+        ...advisorResumeFields,
         directive: `Unrecorded changes were preserved in a recovery commit (${preserved.attemptCommitSha}). ${treeBasisFact ?? ''} Inspect the tree and choose how to proceed.`.replace(/\s+/g, ' ').trim(),
-      };
-    } else if (isUnsettled && input.confirmSettled === true) {
-      pendingJev = {
-        trigger: 'resumed_after_confirmed_settlement',
-        slice: activeSlice,
-        attemptId: pausingAttempt?.attemptId ?? null,
-        attemptCommitSha: worktree.getHeadSha(),
-        changedPaths: [],
-        mutatedPaths: [],
-        verificationChecks: [],
-        executionError: null,
-        workerSignal: null,
-        rawWorkerMessage: null,
-        contextTokens: null,
-        directive: 'Operator confirmed prior execution settled with a clean worktree. Choose how to proceed.',
       };
     } else {
       this.store.updateRunState({
@@ -597,6 +772,24 @@ export class LoopRunner {
         status: 'running',
         haltReason: null,
       });
+      if (isPreparation) {
+        pendingJev = {
+          trigger: 'preparation_resume',
+          slice: null,
+          attemptId: null,
+          attemptCommitSha: currentTreeCommitSha,
+          changedPaths: dirtyPaths,
+          mutatedPaths: [],
+          verificationChecks: [],
+          executionError: null,
+          workerSignal: null,
+          rawWorkerMessage: null,
+          contextTokens: null,
+          directive: dirtyPaths.length > 0
+            ? `Resuming preparation with unrecorded worktree changes (${dirtyPaths.join(', ')}). Inspect the worktree and choose how to proceed.`
+            : 'Resuming preparation. Review the request, investigation reports, and clarifications, then choose the next action.',
+        };
+      }
     }
 
     return this.executeLoop({
@@ -641,6 +834,9 @@ export class LoopRunner {
           ...(input.signal ? { signal: input.signal } : {}),
         });
         lastJevDecision = applied.decision ?? lastJevDecision;
+        if (applied.nextPendingJev) {
+          pendingJev = applied.nextPendingJev;
+        }
         if (!applied.continueLoop) {
           return this.buildResult(input.runId, workerTurnsExecuted, lastJevDecision);
         }
@@ -650,6 +846,24 @@ export class LoopRunner {
       const snapshot = this.store.getRunSnapshot(input.runId);
       if (!snapshot) throw new Error(`run_not_found:${input.runId}`);
       const run = snapshot.run;
+
+      if (run.executionPhase === 'preparation') {
+        pendingJev = {
+          trigger: 'preparation_continue',
+          slice: null,
+          attemptId: null,
+          attemptCommitSha: input.worktree.getHeadSha(),
+          changedPaths: input.worktree.getStatusChangedPaths(),
+          mutatedPaths: [],
+          verificationChecks: [],
+          executionError: null,
+          workerSignal: null,
+          rawWorkerMessage: null,
+          contextTokens: null,
+          directive: 'Continue preparation based on the latest observed facts and choose the next action.',
+        };
+        continue;
+      }
 
       if (run.executionPhase === 'final_gate') {
         const lastAttempt = snapshot.attempts[snapshot.attempts.length - 1];
@@ -698,6 +912,8 @@ export class LoopRunner {
 
       this.store.setInFlightAttempt(input.runId, attemptId);
 
+      const workerModelCfg = resolveRoleModelConfig(run, 'worker', input.model ?? null, input.effort ?? null);
+
       const workerCall = await this.gateway.invoke(
         { runId: input.runId, sliceId: activeSlice.sliceId },
         () => this.adapter.runTurn({
@@ -705,8 +921,8 @@ export class LoopRunner {
           cwd: input.worktree.worktreePath,
           prompt,
           resumeThreadId: run.activeThreadId,
-          ...(input.model !== undefined ? { model: input.model } : {}),
-          ...(input.effort !== undefined ? { effort: input.effort } : {}),
+          ...(workerModelCfg.model ? { model: workerModelCfg.model } : {}),
+          ...(workerModelCfg.effort ? { effort: workerModelCfg.effort } : {}),
           ...(input.signal !== undefined ? { signal: input.signal } : {}),
         }),
       );
@@ -1138,6 +1354,7 @@ export class LoopRunner {
     sliceId: string | null;
     worktreePath: string;
     context: RunContext;
+    role?: DecisionCallRole;
     model: string | null;
     effort: string | null;
     sourceAttemptId: string | null;
@@ -1145,7 +1362,7 @@ export class LoopRunner {
     trigger: string;
     signal?: AbortSignal;
   }): Promise<
-    | { kind: 'decision'; decision: JevDecision; callId: string }
+    | { kind: 'decision'; decision: JevDecision; callId: string; usage: WorkerUsage | null }
     | { kind: 'budget_exceeded'; reason: string }
     | { kind: 'unavailable'; reason: string }
   > {
@@ -1157,9 +1374,11 @@ export class LoopRunner {
         { runId: input.runId, sliceId: input.sliceId },
         async () => {
           const callId = `call-${crypto.randomUUID().slice(0, 8)}`;
+          let capturedUsage: WorkerUsage | null = null;
           this.store.prepareJevCall({
             callId,
             runId: input.runId,
+            role: input.role ?? 'jev',
             sourceAttemptId: input.sourceAttemptId,
             parentCallId: input.parentCallId,
             trigger: input.trigger,
@@ -1173,12 +1392,13 @@ export class LoopRunner {
               context: input.context,
               model: input.model,
               effort: input.effort,
+              onUsage: (u) => { capturedUsage = u; },
               ...(input.signal ? { signal: input.signal } : {}),
             });
-            return { ok: true as const, decision, callId };
+            return { ok: true as const, decision, callId, usage: capturedUsage };
           } catch (error) {
             const errorMessage = error instanceof Error ? error.message : String(error);
-            this.store.finishJevCallError(callId, errorMessage);
+            this.store.finishJevCallError(callId, errorMessage, capturedUsage);
             return { ok: false as const, errorMessage };
           }
         },
@@ -1189,7 +1409,12 @@ export class LoopRunner {
       }
 
       if (gatewayRes.value.ok) {
-        return { kind: 'decision', decision: gatewayRes.value.decision, callId: gatewayRes.value.callId };
+        return {
+          kind: 'decision',
+          decision: gatewayRes.value.decision,
+          callId: gatewayRes.value.callId,
+          usage: gatewayRes.value.usage,
+        };
       }
 
       failedAttempts += 1;
@@ -1200,6 +1425,80 @@ export class LoopRunner {
     }
   }
 
+  private buildJevContext(
+    snapshot: RunSnapshot,
+    request: PendingJevRequest,
+    unsettledInfo?: {
+      inFlightAttemptId: string | null;
+      haltReason: string | null;
+      readOnlyInspectionOnly: boolean;
+    } | null,
+  ): RunContext {
+    const run = snapshot.run;
+    const investigations = this.store.listInvestigationCalls(run.runId).map((inv) => ({
+      callId: inv.callId,
+      trigger: inv.trigger,
+      reportText: inv.reportText,
+      errorMessage: inv.errorMessage,
+    }));
+    const clarifications = this.store.listClarificationQuestions(run.runId).map((q) => ({
+      questionId: q.questionId,
+      questionText: q.questionText,
+      answerText: q.answerText,
+    }));
+
+    const isAdvisorCall = request.role === 'advisor';
+    const allowAdvisorEscalation = !isAdvisorCall
+      && !unsettledInfo?.readOnlyInspectionOnly
+      && hasAdvisorConfigured(run.roleModels);
+
+    const common = {
+      runId: run.runId,
+      startBaselineSha: run.startBaselineSha,
+      verifiedCheckpointSha: run.verifiedCheckpointSha,
+      lastAttemptCommitSha: request.attemptCommitSha,
+      contextTokens: request.contextTokens,
+      ...(request.independentBoundary !== undefined
+        ? { independentBoundary: request.independentBoundary }
+        : {}),
+      trigger: request.trigger,
+      executionError: request.executionError,
+      workerSignal: request.workerSignal,
+      rawWorkerMessage: request.rawWorkerMessage,
+      changedPaths: request.changedPaths,
+      mutatedPaths: request.mutatedPaths,
+      verificationChecks: request.verificationChecks,
+      investigations,
+      clarifications,
+      allowAdvisorEscalation,
+      ...(request.advisorQuestion ? { advisorEscalationQuestion: request.advisorQuestion } : {}),
+      ...(unsettledInfo ? { unsettledInfo } : {}),
+      conditionalNotes: run.conditionalNotes,
+      directive: request.directive,
+    };
+
+    if (run.executionPhase === 'preparation') {
+      return {
+        ...common,
+        executionPhase: 'preparation',
+        target: 'jev',
+        runId: run.runId,
+        requestText: run.requestText,
+        requestSource: run.requestSource,
+        draftContract: run.draftContract,
+      };
+    }
+
+    return {
+      ...common,
+      executionPhase: run.executionPhase,
+      target: 'jev',
+      contract: requireContract(run),
+      activeSlice: request.slice,
+      completedSliceIds: completedSliceIdsOf(snapshot),
+    };
+  }
+
   private async consultJevAndApply(input: {
     runId: string;
     worktree: RunWorktreeHandle;
@@ -1208,43 +1507,25 @@ export class LoopRunner {
     model: string | null;
     effort: string | null;
     signal?: AbortSignal;
-  }): Promise<{ continueLoop: boolean; decision: JevDecision | null }> {
+  }): Promise<{ continueLoop: boolean; decision: JevDecision | null; nextPendingJev?: PendingJevRequest | null }> {
     const snapshot = this.store.getRunSnapshot(input.runId);
     if (!snapshot) throw new Error(`run_not_found:${input.runId}`);
     const run = snapshot.run;
 
-    const jevContext: RunContext = {
-      target: 'jev',
-      contract: requireContract(run),
-      activeSlice: input.request.slice,
-      completedSliceIds: completedSliceIdsOf(snapshot),
-      startBaselineSha: run.startBaselineSha,
-      verifiedCheckpointSha: run.verifiedCheckpointSha,
-      lastAttemptCommitSha: input.request.attemptCommitSha,
-      contextTokens: input.request.contextTokens,
-      ...(input.request.independentBoundary !== undefined
-        ? { independentBoundary: input.request.independentBoundary }
-        : {}),
-      trigger: input.request.trigger,
-      executionError: input.request.executionError,
-      workerSignal: input.request.workerSignal,
-      rawWorkerMessage: input.request.rawWorkerMessage,
-      changedPaths: input.request.changedPaths,
-      mutatedPaths: input.request.mutatedPaths,
-      verificationChecks: input.request.verificationChecks,
-      conditionalNotes: run.conditionalNotes,
-      directive: input.request.directive,
-    };
+    const jevContext = this.buildJevContext(snapshot, input.request);
+    const callRole: 'jev' | 'advisor' = input.request.role === 'advisor' ? 'advisor' : 'jev';
+    const judgeModelCfg = resolveRoleModelConfig(run, callRole, input.model, input.effort);
 
     const outcome = await this.invokeJevWithRetry({
       runId: input.runId,
       sliceId: input.request.slice?.sliceId ?? null,
       worktreePath: input.worktree.worktreePath,
       context: jevContext,
-      model: input.model,
-      effort: input.effort,
+      role: callRole,
+      model: judgeModelCfg.model,
+      effort: judgeModelCfg.effort,
       sourceAttemptId: input.request.attemptId,
-      parentCallId: null,
+      parentCallId: input.request.parentCallId ?? null,
       trigger: input.request.trigger,
       ...(input.signal ? { signal: input.signal } : {}),
     });
@@ -1271,18 +1552,248 @@ export class LoopRunner {
     }
 
     const decision = outcome.decision;
-    if (decision.action === 'approve_completion' && input.request.trigger !== 'final_acceptance_review') {
-      throw new Error('jev_decision_approve_completion_not_allowed');
+    const allowedActions = getAllowedJevActions({
+      executionPhase: run.executionPhase,
+      trigger: input.request.trigger,
+      allowAdvisorEscalation: callRole !== 'advisor' && hasAdvisorConfigured(run.roleModels),
+    });
+    if (!allowedActions.includes(decision.action)) {
+      if (decision.action === 'approve_completion') {
+        throw new Error('jev_decision_approve_completion_not_allowed');
+      }
+      throw new Error(`jev_decision_action_not_allowed:${decision.action}`);
     }
 
-    const lastJevReport = { trigger: input.request.trigger, decision };
+    const lastJevReport = { trigger: input.request.trigger, role: callRole, decision };
     const baseCall = {
       callId: outcome.callId,
       runId: input.runId,
       sourceAttemptId: input.request.attemptId,
       decision: decision as unknown as Record<string, unknown>,
       lastJevReport,
+      usage: outcome.usage,
+      clearPendingAdvisor: callRole === 'advisor',
     };
+
+    if (decision.action === 'consult_advisor') {
+      this.store.recordConsultAdvisorDecision({
+        ...baseCall,
+        restoreAction: 'none',
+        restoredToSha: null,
+        question: decision.question,
+      });
+      const nextPendingJev: PendingJevRequest = {
+        ...input.request,
+        role: 'advisor',
+        advisorQuestion: decision.question,
+        parentCallId: outcome.callId,
+        directive: `Base Jev escalated this judgment to Advisor. Resolve the Advisor Escalation Question above using the observed facts and return the final action decision directly.`,
+      };
+      return { continueLoop: true, decision, nextPendingJev };
+    }
+
+    if (decision.action === 'investigate') {
+      // Keep pendingAdvisor* intact if advisor is the caller so any halt during investigation
+      // still resumes at the advisor rather than falling back to base Jev.
+      this.store.recordJevDecision({
+        ...baseCall,
+        clearPendingAdvisor: false,
+        restoreAction: 'none',
+        restoredToSha: null,
+      });
+
+      if (!this.investigationRunner) {
+        this.store.updateRunState({
+          runId: input.runId,
+          status: 'paused_blocked',
+          haltReason: 'investigation_runner_unavailable',
+        });
+        return { continueLoop: false, decision };
+      }
+
+      const invModelCfg = resolveRoleModelConfig(run, 'jev', input.model, input.effort);
+      const invPrompt = [
+        renderRunContext(jevContext),
+        '',
+        '## Investigation Directive',
+        decision.directive,
+        '',
+        'Return JSON `{ "report": "..." }` with your observed facts and concrete file paths.',
+      ].join('\n');
+
+      const invGatewayRes = await this.gateway.invoke(
+        { runId: input.runId, sliceId: null },
+        async () => {
+          const invCallId = `${input.runId}-inv-${crypto.randomUUID().slice(0, 8)}`;
+          this.store.prepareInvestigationCall({
+            callId: invCallId,
+            runId: input.runId,
+            sourceAttemptId: input.request.attemptId,
+            parentCallId: outcome.callId,
+            trigger: 'jev_investigate',
+            model: invModelCfg.model,
+            effort: invModelCfg.effort,
+          });
+          try {
+            const invOutcome = await this.investigationRunner!.investigate({
+              runId: input.runId,
+              worktreePath: input.worktree.worktreePath,
+              prompt: invPrompt,
+              model: invModelCfg.model,
+              effort: invModelCfg.effort,
+              ...(input.signal ? { signal: input.signal } : {}),
+            });
+            const reportText = invOutcome.report ?? invOutcome.rawText;
+            const errorMessage = invOutcome.ok
+              ? null
+              : (invOutcome.errorMessage ?? (!invOutcome.turnSettled ? 'investigation_turn_unsettled' : 'investigation_failed'));
+            this.store.finishInvestigationCall({
+              callId: invCallId,
+              runId: input.runId,
+              reportText,
+              errorMessage,
+              usage: invOutcome.usage ?? null,
+              clearInFlight: invOutcome.turnSettled,
+            });
+            return { invCallId, invOutcome };
+          } catch (error) {
+            const errorMessage = error instanceof Error ? error.message : String(error);
+            this.store.finishInvestigationCall({
+              callId: invCallId,
+              runId: input.runId,
+              reportText: null,
+              errorMessage,
+              clearInFlight: true,
+            });
+            return {
+              invCallId,
+              invOutcome: {
+                ok: false,
+                report: null,
+                rawText: null,
+                errorMessage,
+                turnSettled: true,
+              },
+            };
+          }
+        },
+      );
+
+      if (!invGatewayRes.allowed) {
+        this.store.updateRunState({
+          runId: input.runId,
+          status: 'halted_budget',
+          haltReason: invGatewayRes.reason,
+          needsJevOnResume: true,
+        });
+        return { continueLoop: false, decision };
+      }
+
+      const { invCallId, invOutcome } = invGatewayRes.value;
+      if (!invOutcome.turnSettled) {
+        this.store.updateRunState({
+          runId: input.runId,
+          status: 'halted_unsettled',
+          haltReason: invOutcome.errorMessage ?? 'investigation_turn_unsettled',
+        });
+        return { continueLoop: false, decision };
+      }
+
+      const nextPendingJev: PendingJevRequest = {
+        ...input.request,
+        // Preserve original trigger (e.g. `final_acceptance_review`) so allowed actions
+        // like `approve_completion` are never stripped after a read-only investigation.
+        trigger: input.request.trigger,
+        parentCallId: invCallId,
+        attemptCommitSha: input.worktree.getHeadSha(),
+        changedPaths: input.worktree.getStatusChangedPaths(),
+        directive: invOutcome.ok
+          ? `Investigation ${invCallId} completed. Review the investigation report above and choose the next action.`
+          : `Investigation ${invCallId} failed (${invOutcome.errorMessage ?? 'unknown_error'}). Review any raw output/error above and choose the next action.`,
+      };
+      return { continueLoop: true, decision, nextPendingJev };
+    }
+
+    if (decision.action === 'begin_execution') {
+      let normalizedContract: TaskContract;
+      try {
+        normalizedContract = normalizeTaskContract(decision.contract);
+      } catch (error) {
+        const validationError = error instanceof Error ? error.message : String(error);
+        this.store.recordJevDecision({
+          ...baseCall,
+          clearPendingAdvisor: false,
+          restoreAction: 'none',
+          restoredToSha: null,
+        });
+        const nextPendingJev: PendingJevRequest = {
+          ...input.request,
+          trigger: 'contract_validation_failed',
+          parentCallId: outcome.callId,
+          directive: `The proposed contract failed structural validation (${validationError}). Fix the contract format (ensure non-empty objective, at least one slice with verificationCommands or skipVerification: true) and return a valid action.`,
+        };
+        return { continueLoop: true, decision, nextPendingJev };
+      }
+
+      const firstSlice = normalizedContract.slices[0]!;
+      const initialPrompt = renderRunContext({
+        executionPhase: 'slice_execution',
+        target: 'worker',
+        contract: normalizedContract,
+        activeSlice: firstSlice,
+        completedSliceIds: [],
+        startBaselineSha: run.startBaselineSha,
+        verifiedCheckpointSha: run.verifiedCheckpointSha,
+        conditionalNotes: run.conditionalNotes,
+        directive: `Implement slice "${firstSlice.sliceId}": ${firstSlice.objective}`,
+      });
+
+      this.store.activatePreparationContract({
+        runId: input.runId,
+        contract: normalizedContract,
+        callId: outcome.callId,
+        decision: decision as unknown as Record<string, unknown>,
+        lastJevReport,
+        initialPrompt,
+        usage: outcome.usage,
+        clearPendingAdvisor: callRole === 'advisor',
+      });
+
+      // SOT §3.2: if preparation worktree had unrecorded changes and Jev chose to begin
+      // execution, preserve them on the newly activated first slice before the worker runs.
+      const dirtyPaths = input.worktree.getStatusChangedPaths();
+      if (dirtyPaths.length > 0) {
+        const postSnap = this.store.getRunSnapshot(input.runId);
+        const attemptNumber = (postSnap?.attempts.length ?? 0) + 1;
+        const attemptId = `${input.runId}-attempt-${attemptNumber}`;
+        const committed = input.worktree.commitSettledAttempt({
+          settled: true,
+          sliceId: firstSlice.sliceId,
+          attemptNumber,
+          message: `relay(${input.runId}): preserved preparation worktree changes on begin_execution`,
+        });
+        this.store.recordAttempt({
+          attemptId,
+          runId: input.runId,
+          sliceId: firstSlice.sliceId,
+          attemptNumber,
+          threadId: null,
+          turnId: null,
+          parentCommitSha: committed.parentCommitSha,
+          attemptCommitSha: committed.attemptCommitSha,
+          turnStatus: 'interrupted',
+          turnSettled: true,
+          changedPaths: committed.changedPaths,
+          usage: null,
+          executionError: null,
+          signalStatus: 'missing',
+          workerSignal: null,
+          rawMessage: null,
+        });
+      }
+
+      return { continueLoop: true, decision };
+    }
 
     if (decision.action === 'approve_completion') {
       this.store.recordJevDecision({ ...baseCall, restoreAction: 'none', restoredToSha: null });

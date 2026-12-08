@@ -158,6 +158,7 @@ export class AgyWorkerAdapter implements WorkerAdapter, ReadOnlyStructuredRunner
       status: raw.status,
       rawText: raw.finalMessageText,
       error: raw.executionError,
+      usage: raw.usage,
     };
   }
 
