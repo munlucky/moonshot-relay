@@ -422,6 +422,7 @@ test('Slice clarification answer survives storage interruption and failed judgme
   const question = 'Which value should be written?';
   const answer = 'approved';
   const events: string[] = [];
+  const judgeInputs: Array<{ trigger: string | null | undefined; directive: string }> = [];
   let workerCalls = 0;
   let judgeCalls = 0;
   const runner = new LoopRunner({
@@ -447,17 +448,12 @@ test('Slice clarification answer survives storage interruption and failed judgme
       async judge(input) {
         judgeCalls += 1;
         events.push(`jev:${judgeCalls}`);
+        judgeInputs.push({ trigger: input.context.trigger, directive: input.context.directive });
         if (judgeCalls === 1) return { action: 'ask_user', question };
         if (judgeCalls === 2) {
-          assert.equal(input.context.trigger, 'resumed_judge_retry');
-          assert.ok(input.context.directive?.includes(question));
-          assert.ok(input.context.directive?.includes(answer));
           throw new Error('temporary_judge_failure');
         }
         if (judgeCalls === 3) {
-          assert.equal(input.context.trigger, 'resumed_judge_retry');
-          assert.ok(input.context.directive?.includes(question));
-          assert.ok(input.context.directive?.includes(answer));
           return { action: 'continue_session', directive: `${question}\n${answer}` };
         }
         return { action: 'approve_completion', summary: 'Approved value verified.' };
@@ -506,14 +502,21 @@ test('Slice clarification answer survives storage interruption and failed judgme
 
   const unavailable = await runner.resumeRun({ runId: 'run-slice-answer' });
   assert.equal(unavailable.status, 'paused_judge_unavailable');
+  assert.equal(unavailable.haltReason, 'temporary_judge_failure');
   assert.equal(unavailable.workerTurnsExecuted, 0);
   assert.equal(unavailable.snapshot.run.needsJevOnResume, true);
   assert.deepEqual(events, ['worker:1', 'jev:1', 'jev:2']);
+  assert.equal(judgeInputs[1]?.trigger, 'resumed_after_budget_halt');
+  assert.ok(judgeInputs[1]?.directive.includes(question));
+  assert.ok(judgeInputs[1]?.directive.includes(answer));
 
   const completed = await runner.resumeRun({ runId: 'run-slice-answer' });
   assert.equal(completed.status, 'completed');
   assert.equal(completed.snapshot.run.needsJevOnResume, false);
   assert.deepEqual(events, ['worker:1', 'jev:1', 'jev:2', 'jev:3', 'worker:2', 'jev:4']);
+  assert.equal(judgeInputs[2]?.trigger, 'resumed_judge_retry');
+  assert.ok(judgeInputs[2]?.directive.includes(question));
+  assert.ok(judgeInputs[2]?.directive.includes(answer));
   assert.equal(await readFile(path.join(paused.snapshot.run.worktreePath, 'value.txt'), 'utf8'), answer);
 });
 
