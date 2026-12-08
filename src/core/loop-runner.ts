@@ -513,7 +513,6 @@ export class LoopRunner {
         runId: run.runId,
         status: 'running',
         haltReason: null,
-        needsJevOnResume: false,
       });
       const isFinalAcceptanceResume = run.executionPhase === 'final_gate';
       // A halt after the answer arrived (judge unavailable, budget) must not drop the
@@ -553,7 +552,7 @@ export class LoopRunner {
               ? [`Run was previously paused with block reason: "${previousBlockReason}". Operator requested resume. Inspect the preserved worktree and current state, and choose the next action.`]
               : isBudgetJevResume
                 ? ['Run previously halted on continuous-loop budget before Jev judgment. Operator requested resume. Inspect the preserved state and choose the next action.']
-                : ['Jev judgment previously failed. Operator requested resume. Inspect the preserved state and choose the next action.']),
+                : ['A Jev judgment was pending when execution stopped, or a previous judgment failed. Operator requested resume. Inspect the preserved state and choose the next action.']),
         ].join(' '),
       };
     } else if (preserved) {

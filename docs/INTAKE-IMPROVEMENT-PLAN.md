@@ -1,6 +1,6 @@
 # Relay v2 작업 전 단계 전략 — Jev 판단으로 실행 루프 연결
 
-2026-12-08 · 기준 코드 `86dcc019` · 상태: 코드 대조 리뷰 반영, 런타임 미구현. 저장·재개 의미 변경을 포함하는 구현 계획이다.
+2026-12-08 · 기준 코드 `3536b41e` 및 이번 답변 재개 수정. 1단계 저장 기반과 2단계의 기존 계약 Run 답변 재판단은 구현·회귀 검증했다. 준비 Run, 조사·어드바이저, 진입점 교체와 실모델 평가는 남아 있다.
 
 이 문서는 앞선 채팅 스킬 중심의 7단계 준비 계획을 대체한다. [SOT](SOT.md)의 `Fact Collection → Jev Judgment → Thin Orchestrator`를 최초 요청부터 적용하기 위한 변경안이다. 현재 SOT의 “채팅 스킬이 계약을 준비”하는 책임도 구현 시 함께 개정한다.
 
@@ -21,7 +21,7 @@
 | --- | --- | --- |
 | `src/cli/relay.ts` | 완성된 `--contract`만 받아 startRun 호출 | 요청 파일 입력을 추가하고 기존 계약 입력도 첫 Jev 판단에 연결 |
 | `src/core/loop-runner.ts`, startRun | 첫 슬라이스 존재를 요구하고 곧바로 Implement 지시 | Run 생성 뒤 첫 Jev 판단. 준비 중에는 슬라이스 불필요 |
-| `src/storage/run-store.ts` | contract 필수, phase는 slice_execution/final_gate | 준비 중 요청과 선택적 초안 저장, 계약 활성화 시 슬라이스 등록 |
+| `src/storage/run-store.ts` | contract 필수, phase는 slice_execution/final_gate. 질문은 clarification_questions에, Jev 판단은 decision_calls에 저장 | 준비 중 요청과 선택적 초안 저장, 계약 활성화 시 슬라이스 등록 |
 | `src/core/jev-judge.ts` | 읽기 전용 조사와 행동별 최소 유니온 | 준비 문맥 및 구현 진입 행동 연결 |
 | `src/adapters/codex-adapter.ts` 및 제공자 어댑터 | ReadOnlyStructuredRunner 존재 | Jev가 추가 조사를 맡길 때 같은 읽기 전용 실행 경로 재사용 |
 | `src/core/model-gateway.ts` | Run 단위 예산, sliceId=null 호출 지원 | 준비 판단·조사도 같은 호출 예산으로 계수 |
@@ -89,38 +89,40 @@ begin_execution의 contract는 기존 TaskContract 입력을 재사용한다. SO
 
 ### 실제 SQLite 마이그레이션
 
-현재 runs.contract_json은 NOT NULL이므로 계약 없는 준비 Run을 위해 runs만 재구성한다. attempts의 slice_id·attempt_number·signal_status 등은 기존 의미와 제약을 그대로 유지한다. 조사 출력을 워커 신호로 표시하거나 무관한 필드를 채워 넣지 않는다.
+현재 runs.contract_json은 nullable로 재구성됐지만 Run 생성·문맥은 여전히 활성 계약을 요구한다. 계약 없는 준비 Run에는 추가 상태·타입·렌더링 연결이 필요하다. attempts도 기존 jev_decision_json 제거를 위해 이미 재구성됐다. 이후 조사 출력을 워커 신호로 표시하거나 무관한 필드를 채워 넣지 않는다.
 
 | 대상 | 저장 변경 | 기존 데이터 처리 |
 | --- | --- | --- |
-| runs | contract_json을 nullable로 변경. 준비 요청/초안, 질문 이력과 대기 질문 참조를 저장할 필드 추가 | 기존 계약·phase·Run ID·예산·체크포인트를 그대로 복사. 계약 없는 preparation만 SQL NULL 사용 |
-| decision_calls (신규) | Jev 판단과 읽기 전용 조사 호출을 종류별로 저장 | 기존에 복구 가능한 Jev 결정만 출처와 함께 이관. attempts는 재구성하지 않음 |
+| runs (기반 완료, 준비 입력은 후속) | contract_json nullable, pending_question_id와 last_jev_report_json 보유. 준비 요청/초안·phase는 추가 연결 필요 | 기존 계약·phase·Run ID·예산·체크포인트 복사 완료 |
+| attempts (기반 완료) | jev_decision_json 제거, 구현 시도와 검증 연결 유지 | 기존 결정을 decision_calls로 이관하며 재구성 완료 |
+| clarification_questions (기반 완료) | 질문 원문·답변·출처·시각 이력 | paused_clarification의 복구 가능한 pending_prompt만 이관 완료 |
+| decision_calls (Jev 기반 완료, 조사는 후속) | 현재 Jev 호출·결정·오류와 출처 시도 저장 | 복구 가능한 기존 결정 이관 완료. 조사·어드바이저 기록은 3·4단계 |
 
 mapRunRow의 계약 기본값으로 사용하는 빈 TaskContract는 준비 상태 표현으로 쓰지 않는다. 준비의 null과 기존 활성 계약 파싱 오류를 구분하고, 후자를 가짜 계약으로 복구하지 않는다. slices·verifications의 실제 구현/검증용 NOT NULL은 완화할 필요가 없다.
 
-현재 agent 컬럼 존재 확인만으로 처리하는 초기화에서, SQLite user_version을 사용하는 작은 순차 마이그레이션으로 옮긴다. 버전 없는 기존 DB는 실제 컬럼을 확인해 기존 agent 유무 두 형태를 수용한다. runs 재구성과 신규 필드·아래 호출 테이블 생성, 데이터 복사, 기존 PK·외래키 보존 및 검사는 하나의 마이그레이션 트랜잭션으로 처리한다. SQLite 재구성에 필요한 foreign_keys 설정 변경은 트랜잭션 밖에서 수행하고 복원하며, foreign_key_check를 통과한 뒤 버전을 올린다. 참조 행의 cascade 삭제가 일어나지 않는 create-copy-drop-rename 순서를 사용한다. 실패 시 기존 데이터와 버전으로 롤백하고 모델 실행을 시작하지 않는다. 현재 스키마에 별도 CREATE INDEX는 없으며 PK에 따른 자동 인덱스와 구분한다. 존재하지 않는 보조 인덱스 복원을 작업으로 넣지 않는다. 새 호출 원장의 Run별 순서 조회는 (run_id, call_sequence) UNIQUE로 지원한다. 기존 조회 전반의 인덱스 최적화는 이번 범위가 아니다. 운영 DB를 이번 문서 작업에서 변경하지 않는다.
+현재 SQLite user_version 1·2 마이그레이션은 runs와 attempts를 각각 재구성하고, clarification_questions와 decision_calls를 생성한다. 버전 없는 DB의 agent 컬럼 유무를 확인하고, 외래키 설정을 트랜잭션 밖에서 전환해 복사·검사 후 버전을 올린다. 실패 시 롤백한다. decision_calls의 현재 순서 조회는 created_at DESC, rowid DESC이며 callSequence나 (run_id, call_sequence) UNIQUE는 현재 필요성이 입증되지 않았다. 후속 조사·어드바이저에서 순서 의미가 더 필요해질 때 실제 조회와 함께 판단한다. 운영 DB는 이번 작업에서 변경하지 않는다.
 
 ### 질문 이력과 다음 실행 프롬프트 분리 — 선행 수정
 
-현재 pendingPrompt는 사용자 질문과 다음 워커 입력을 겸한다. resume은 질문/답변을 다음 프롬프트에 넣지만 원본 교환을 독립적으로 저장하지 않는다. 즉 바로 다음 입력의 전달은 존재하고, 장기 재관측에 사용할 영속 질문/답변 이력이 없는 것이 정확한 결함이다.
+기존 pendingPrompt의 질문 겸용 문제는 clarification_questions와 pendingQuestionId 분리로 수정됐다. 현재 답변은 저장 원장에서 읽어 Jev로 재판단하며, 이번 수정은 답변 저장 직후 중단돼도 needsJevOnResume이 같은 트랜잭션에서 남도록 한다.
 
-Run에 clarificationHistory(질문 ID, 질문을 만든 판단 ID/기존 출처, 질문 원문, 수신한 답변, 시각)와 pendingQuestionId를 분리해 저장한다. 이력은 기존 Run의 JSON 컬럼으로 충분하며 별도 질문 서비스·테이블은 만들지 않는다. pendingPrompt는 다음 모델 실행용 지시만 담고 질문 보관소로 쓰지 않는다. 답변 저장과 재판단 대기 연결은 하나의 트랜잭션에서 수행하며, Jev 호출 전 중단돼도 질문과 답변이 남아야 한다.
+질문 이력은 runs JSON이 아니라 clarification_questions 테이블에 저장한다. pendingPrompt는 다음 모델 실행 지시용으로 남긴다. 답변 저장과 재판단 대기 표시는 한 트랜잭션이며 정상 Jev 결정 기록이 대기 표시를 해소한다. 질문 이력의 영속 저장과 여러 질문의 결정 근거를 RunContext·첫 워커·후속 Jev에 전달하는 일은 별개다. 후자는 3단계 준비 문맥 연결에서 구현·검증한다.
 
 기존 paused_clarification Run은 상태가 확인된 pendingPrompt를 대기 질문으로 이관하고 lastJevReport/연결된 시도를 출처로 보존한다. 다른 상태의 pendingPrompt를 질문으로 추측하지 않는다. 과거에 덮어써져 복구할 수 없는 답변은 만들어내지 않고 이력 한계를 표시한다. 무응답은 pendingQuestionId를 유지한다. 이 수정은 preparation보다 먼저 기존 구현·재개 경로에 적용한다.
 
 ### 판단·조사 호출 원장과 출처 연결
 
-예정했던 jev_calls를 **decision_calls**로 명명하고 Jev 판단과 그 판단이 요청한 읽기 전용 조사를 함께 기록한다. 조사 결과를 JevDecision으로 가장하지 않고 kind=judgment/investigation으로 구별한다. 구현 워커 호출과 Git 시도는 기존 attempts에 남긴다. 별도 investigations 테이블이나 범용 이벤트 시스템을 추가하지 않는다.
+**decision_calls**는 현재 Jev 판단 호출·결정·오류를 저장한다(kind=jev). 3단계에서 읽기 전용 조사를 연결할 때 kind=investigation과 결과 report를 확장한다. 조사 결과를 JevDecision으로 가장하지 않는다. 구현 워커 호출과 Git 시도는 기존 attempts에 남긴다. 별도 investigations 테이블이나 범용 이벤트 시스템은 추가하지 않는다.
 
-공통 필드는 callId, runId, callSequence, kind, sourceAttemptId(nullable), parentCallId(nullable), trigger, role/model/effort, 전달 문맥(또는 불변 저장 참조), 사용량·시각·정착 사실이다. 결과는 kind별로 judgment의 decision 또는 investigation의 report이며 실패 시 원문·error를 보존한다. 조사에는 attemptNumber·WorkerSignalParseStatus·restoreAction이 없다. 호출 순서는 이 원장 내부의 순서이며 기존 attempt_number와 독립이다.
+현재 필드는 callId, runId, kind, sourceAttemptId(nullable), parentCallId(nullable), trigger, model/effort, decision_json, error_message, created_at이다. parentCallId는 Jev writer에서 현재 null로 전달된다. 호출 문맥·사용량·정착 사실·원문 및 조사 report는 아직 저장되지 않는다. 3단계 조사 호출에서는 부모 판단과 report·오류·전달 문맥/불변 참조·정착 상태를 연결하고, 4단계 어드바이저에서는 역할·모델·사용량과 부모 호출 사슬을 연결한다. 조사에는 attemptNumber·WorkerSignalParseStatus·restoreAction을 부여하지 않는다.
 
 - sourceAttemptId는 **판단에 전달한 구현 사실의 출처 시도**다. 최초 요청/준비 조사에는 null이고, 구현 중에는 실제 근거 시도를 유지한다. “최근 시도”로 임의 교체하지 않는다.
-- parentCallId는 이 호출을 발생시킨 바로 앞 판단·조사를 가리킨다. `Jev(investigate) → investigation(report) → Jev(다음 판단)`과 `Jev(consult_advisor) → advisor(결정)`를 같은 방식으로 연결한다. 후속 판단은 report의 callId와 원문을 받아 조사 근거가 사라지지 않게 한다.
+- parentCallId의 실제 writer와 전달 문맥은 3단계 조사에서 `Jev(investigate) → investigation(report) → Jev(다음 판단)`을 연결할 때, 4단계 어드바이저에서 `Jev(consult_advisor) → advisor(결정)`을 연결할 때 구현한다. 후속 판단은 앞선 report의 callId와 원문을 받아야 한다.
 - 준비 호출을 attempts에 넣지 않으므로 조사 세 번 뒤 첫 구현 시도는 기존 구현/보존 시도가 없는 경우 attempt-1이다. 복구 커밋이 이미 있으면 기존 번호 규칙을 그대로 따른다.
 
-호출 준비 행은 호출 전에 만들고 그 행을 결과로 마감한다. 실제 호출 여부는 예산 계수와 구분한다. 새 호출/재시도는 새 행으로 연결하며 이전 오류를 덮어쓰지 않는다. Run에 대기 호출 참조와 진행 중 호출 참조를 보존해 조사나 어드바이저 실행 도중 종료 미확인도 기존 정착 판단에 전달한다. 코딩용 inFlightAttemptId에 조사 callId를 넣지 않는다. needsJevOnResume 불리언만으로 원래 입력을 재구성하지 않는다. 결과 저장과 다음 실행 지시 연결은 기존 트랜잭션 경계에 둔다.
+현재 Jev 호출은 준비 행을 호출 전에 만들고 결과 또는 오류로 마감한다. 실제 호출 여부는 예산 계수와 구분한다. 새 호출/재시도는 새 행을 사용한다. 3단계 조사와 4단계 이관을 도입할 때 각 호출의 대기·진행 참조와 종료 미확인 사실을 Run에 연결하되 코딩용 inFlightAttemptId에 조사 callId를 넣지 않는다. needsJevOnResume 불리언만으로 조사·이관 입력을 재구성하지 않는다.
 
-**호환 뷰는 유지한다.** 기존 attempts.jev_decision_json과 runs.last_jev_report_json은 마지막 Jev 결정을 보여주는 파생 저장값으로 유지하고, 전체 이력의 유일 권위는 decision_calls로 한다. 한 저장 함수가 판단 기록과 해당 파생값을 같은 트랜잭션에서 갱신한다. investigation 결과는 두 결정 필드를 갱신하지 않는다. sourceAttemptId가 null인 준비 판단은 attempts를 갱신하지 않는다. sourceAttemptId가 있는 판단만 해당 시도의 마지막 결정 뷰를 갱신한다. 기존 독립 updateAttemptJevDecision 호출 경로는 이 단일 저장 경로로 통합한다.
+**현재 저장 역할:** attempts.jev_decision_json은 제거됐다. decision_calls.decision_json이 판단 이력의 권위이며 runs.last_jev_report_json은 최근 Jev 보고를 보여주는 Run 수준 스냅샷이다. 같은 결정 저장 트랜잭션에서 둘을 갱신하고 needsJevOnResume을 해소한다. sourceAttemptId가 있는 경우 attempts에는 복원 행동만 기록한다. 향후 investigation 결과는 Jev 결정으로 기록하거나 최근 Jev 보고를 덮어쓰지 않는다.
 
 마이그레이션은 복구 가능한 기존 최종 결정만 원 출처와 함께 보존하며 사라진 과거 사슬은 추정하지 않는다. 과거 모델 호출 수는 원장의 기존 누적값을 유지하고, 복원한 결정 기록을 새 모델 호출로 계수하지 않는다.
 
@@ -138,7 +140,7 @@ contract.objective/taskId/slices에 대한 무조건 역참조를 없애고, 준
 
 **초기 문맥:** 원 요청, 제공된 계약/문서, 이미 확인된 사용자 결정, 원본 repo와 기준 SHA, 관련된 로컬 변경 사실을 Jev에 전달한다. 채팅 진입점이 요청을 계약으로 재해석해 확정하지 않는다. 저장소 탐색은 Jev가 필요에 따라 수행한다.
 
-**기준점:** 현재 Worktree 격리 방식을 재사용해 준비부터 같은 실행 Worktree를 사용한다. 준비 중에는 읽기 전용 모델 실행을 사용하고 계약 원문과 구조화 정보는 Host가 원장에 기록한다. 작업 트리에 계획 파일을 넣어 제품 변경으로 혼입시키지 않는다. 관련 미커밋 파일이나 기준점 차이는 Jev에게 사실로 전달하고 임의 복사·commit·stash를 하지 않는다.
+**기준점과 준비 변경:** 현재 Worktree 격리 방식을 재사용해 준비부터 같은 실행 Worktree를 사용한다. 준비 중에는 읽기 전용 모델 실행을 사용하고 계약 원문과 구조화 정보는 Host가 원장에 기록한다. 작업 트리에 계획 파일을 넣어 제품 변경으로 혼입시키지 않는다. 준비 Worktree에 미기록 변경이 생긴 채 재개하면 변경 사실·무손실 경로·종료 정착 여부를 Jev에 전달한다. 준비 단계에서 가짜 슬라이스·시도·보존 커밋을 만들지 않는다. 종료가 불명확하면 SOT의 쓰기 차단·읽기 전용 조사·명시적 정착 확인을 적용한다. 구현 진입 때는 종료가 확인된 변경만 실제 활성 슬라이스와 연결해 기존 시도 커밋 경계로 인계하고 검증 기준 트리에 포함한다. 그 연결과 검증 기준이 확정되지 않은 변경은 구현 워커 진입을 차단하고 Jev에 사실로 돌려준다. 임의 복사·stash나 무근거 폐기는 하지 않는다.
 
 **조사 결과:** 현재 rawWorkerMessage를 600자로만 표시하는 경로는 준비 조사 결과 전달에 그대로 쓰지 않는다. 준비의 핵심 근거가 사라지지 않도록 저장된 원문 결과를 공통 문맥에 전달한다. 문맥 때문에 생략이 필요하면 생략 사실과 다시 읽을 수 있는 원문 위치를 보존한다. 새로운 검색 인프라는 만들지 않는다.
 
@@ -230,7 +232,7 @@ Jev는 새 근거를 얻을 때 현재 초안을 보완한다. 초안의 모든 
 
 begin_execution의 TaskContract에는 SOT/ExecPlan 원문과 구조화된 슬라이스·검증 정보를 담는다. Host는 이를 활성 계약으로 원장에 저장하고 공통 문맥에 직접 전달한다. 신규 Run의 contractDir는 null이어도 된다. 현재 실행에 계약 파일 출력 소비자가 없으므로 YAML writer와 계약 파일 자동 출력은 이번 구현에서 제외한다. 기존 --contract 입력 로더는 유지한다. 사용자가 파일 내보내기를 요청하는 기능은 별도 후속 범위이며, 도입하더라도 원장 스냅샷에서 파생된 읽기용 사본으로 구분한다. 저장소별 projectSot는 경로 참조를 유지한다.
 
-첫 워커와 후속 Jev는 동일한 활성 계약과 관련 결정 근거를 받는다. 계약 디렉터리만 수정했다고 실행 중 계약이 자동 변경되는 것으로 취급하지 않는다. 기존 계약을 입력받은 경우에도 이 경로로 필요한 부분을 수정·활성화하고 사용자 원본 파일을 임의로 덮어쓰지 않는다.
+3단계 연결 후 첫 워커와 후속 Jev는 동일한 활성 계약과 관련 질문·결정 근거를 받는다. 현재는 질문 이력이 저장돼도 여러 질문의 근거가 RunContext와 첫 워커에 자동 전달되지 않는다. 계약 디렉터리만 수정했다고 실행 중 계약이 자동 변경되는 것으로 취급하지 않는다. 기존 계약을 입력받은 경우에도 이 경로로 필요한 부분을 수정·활성화하고 사용자 원본 파일을 임의로 덮어쓰지 않는다.
 
 구성 품질은 대표 작업에서 **요청 → 결정 근거 → SOT의 기대 동작 → 계획의 변경 → 실제 검증 방법 → 첫 워커 입력**을 따라 검수한다. 이 연결은 별도 추적 매트릭스 제출 의무가 아니다. 원문 요구 누락, 무근거 범위 추가, 실행 기준점에 없는 참조, 문서 간 충돌, 시험 방법 누락을 실제 계약과 입력에서 확인한다. Host 자동 검사는 기존 파서·슬라이스 저장·문맥 전달의 일치에 한정하고 의미적 충분성을 키워드로 검사하지 않는다.
 
@@ -247,6 +249,8 @@ begin_execution의 TaskContract에는 SOT/ExecPlan 원문과 구조화된 슬라
 Jev 지침은 “관측 사실과 사용자 의도를 바탕으로 다음 행동을 선택하고, 조사할 사실과 사용자가 선택할 결정을 구별하며, 충분하면 구현으로 진행한다”는 책임을 중심으로 한다. 특정 단어 목록·필수 질문 개수·필수 분석 단계는 넣지 않는다. 기존 승인과 위임을 존중하고 형식적 확인 질문을 요구하지 않는다.
 
 사용자 실행 의도는 여전히 필요하다. 계획 작성만 요청한 채팅을 자동으로 relay run에 넣지 않는다. --land 권한도 기존 의미를 유지한다. 준비 완료를 별도 사용자 승인 화면으로 만들지 않는다.
+
+진입점 자산은 소스의 `skills/moonshot-relay/SKILL.md`, `docs/USAGE.md`, CLI 옵션과 함께 바꾼다. 현재 소스 스킬은 계약 디렉터리 생성과 `relay run --contract`를 안내하며 `--request-file`을 사용하지 않는다. `docs/USAGE.md`의 M1 재개 가이드 참조는 실제 파일을 가리킨다. 소스 트리에 독립 `scripts/`와 설치 프로필은 없으므로 그 경로의 스크립트 실행이나 설치본 갱신을 현재 구현으로 주장하지 않는다. 5단계에서 새 진입점이 실제 사용하는 참조를 소스에서 검사하고 유효한 경로만 유지한다. 사용하지 않는 구 경로와 외부 설치 프로필의 정리는 별도 후속 범위다. 설치된 스킬·프로필의 현재 상태는 이번 소스 대조로 검증하지 않았다.
 
 ## 10. 역할별 모델 최적화와 제공자 조사
 
@@ -309,8 +313,8 @@ Antigravity의 일반 CLI는 --model/--effort를 지원하지만 내장 Orchestr
 
 | 순서 | 구현 묶음 | 연결할 대상 | 완료 증거 |
 | --- | --- | --- | --- |
-| 1 | 저장 기반과 현행 질문 유실 수정 | run-store 마이그레이션, 질문/답변 이력, decision_calls | 기존 DB 복사본에서 이관·재실행·실패 롤백, 원래 ID·검증·예산 보존. 질문 원문/답변과 판단 출처 유지 |
-| 2 | 모든 phase의 답변 재판단 통일 | resume, 공통 문맥, 대기 판단 참조 | 답변 후 Jev가 실제 다음 행동 선택. 예산/판단불능 연속 중단에도 답변·원 관측이 유지 |
+| 1 — 기반 완료 | 저장 기반과 기존 질문 유실 수정 | runs·attempts 재구성, clarification_questions, decision_calls Jev 기록 | DB 마이그레이션·이력·출처 테스트. 운영 DB 이관은 수행하지 않음 |
+| 2 — 기존 계약 Run 완료 | 답변 재판단과 중단 재개 | resume, needsJevOnResume, 저장 질문/답변 | 답변 저장 직후 중단 및 Jev 실패 후 재개 테스트에서 Jev 선호출·정상 결정 후 대기 해소. preparation 적용은 3단계 |
 | 3 | 준비 Run과 명시적 행동 | nullable 계약과 phase별 RunContext, decision_calls 조사 기록, 요청 입력, investigate, begin_execution, 허용 행동 집합 | 계약·가짜 슬라이스 없이 시작. 준비 헤더/phase 표시, 조사 결과 재관측과 계약/슬라이스 활성화. 스키마·파서·집행기가 동일 허용 집합 사용 |
 | 4 | 역할별 모델과 선택적 이관 | CLI 구성, Run 설정, ModelGateway, 어댑터 관측 | 기본 Jev/워커 분리. 기본 결정→어드바이저 결정 사슬, 실제 사실 출처와 사용량·재개 계승 |
 | 5 | 진입 안내 교체와 실모델 검증 | SOT, STRATEGY, USAGE, 채팅 스킬 | 채팅/직접 CLI가 같은 준비 루프 사용. 기존 재개 문서·테스트의 워커 직행 기대를 새 동작으로 갱신 |
@@ -341,15 +345,15 @@ Antigravity의 일반 CLI는 --model/--effort를 지원하지만 내장 Orchestr
 | --- | --- | --- |
 | 입력·상태·문맥 | request-file, preparation, nullable 활성 계약, phase별 RunContext와 runId/요청 출처 헤더 | 가짜 계약 없이 준비를 저장·렌더링 |
 | 행동·스키마 | investigate, begin_execution, consult_advisor, 단일 허용 행동 집합, 최소 report 출력 | 행동 의미 중복과 스키마 조합 폭증 제거 |
-| 기존 저장 | runs만 재구성·버전 마이그레이션, 질문 이력/대기 참조 분리. attempts 유지 | 계약 NOT NULL 충돌 해소, 시도 번호·워커 신호 의미 보존 |
-| 판단·조사 저장 | decision_calls, 대기/진행 중 호출 참조, 단일 저장 경로로 파생하는 기존 마지막 결정 뷰 | 조사와 워커 시도 분리, 결정 사슬·중단 재개 출처 보존 |
+| 기존 저장 | 완료된 runs·attempts 재구성, clarification_questions와 질문 대기 참조. 준비 입력 연결은 후속 | 기존 ID·시도 번호·검증 연결 보존 |
+| 판단·조사 저장 | 현재 decision_calls의 Jev 판단 이력과 runs.last_jev_report_json. 조사·어드바이저·대기/진행 참조는 후속 | 판단 출처와 향후 결정 사슬·중단 재개 출처 보존 |
 | 재개 동작 | 모든 phase의 사용자 답변을 Jev로 전달 | 전제 변경을 판단 주체가 직접 관측 |
 | 모델·관측 | 역할별 모델 설정, 읽기 전용 호출 사용량 전달 | 선택적 이관과 실제 비용 비교 |
 
 YAML writer·자동 계약 파일 출력·별도 준비 DB·난이도 분류기·불리언별 스키마 사본은 추가하지 않는다. 어드바이저는 모든 Jev에 강제하지 않는다. 기존 어댑터·ModelGateway·Worktree·검증 실행은 재사용하되 필요한 데이터 계약 변경을 포함한다.
 
-후속 리뷰 반영: 조사 기록은 attempts에서 decision_calls로 이동하고 attempts 재구성을 제외했다. 준비 문맥은 타입과 렌더링을 함께 변경하며, 마지막 결정 뷰는 단일 쓰기 경로에서 파생해 유지하기로 확정했다.
+후속 리뷰 반영: 조사 기록은 attempts가 아닌 decision_calls에 넣는다. 다만 기존 Jev 결정 컬럼 제거를 위해 attempts 재구성은 이미 완료됐다. 준비 문맥은 타입과 렌더링을 함께 변경하며, 최근 Jev 보고는 Run 스냅샷으로 유지한다.
 
 리뷰 반영 판단: NOT NULL·질문 원장·답변 경로·결정 사슬·출력 스키마 지적은 채택했다. phase 분기 자체가 의미 추론이라는 해석은 채택하지 않았지만, 조사와 코딩 세션을 같은 행동명으로 표현한 설계는 investigate로 교정했다. pendingPrompt의 덮어쓰기는 확인했으며, 바로 다음 워커 입력에는 질문/답변이 포함된다는 점도 보존해 “영속 교환 이력과 후속 재관측 연결의 부재”로 결함을 정확히 기술했다.
 
-현재 문서는 전략이며 코드·DB·설치 스킬은 변경하지 않았다. 다음 구현에서는 위 연결의 동작과 실모델 판단을 확인한 뒤 완료를 판단한다.
+현재 1단계 기반과 기존 계약 Run의 2단계 답변 재판단·재개 경계가 구현됐다. 3~5단계의 준비 Run, 조사·결정 근거 전달, 역할별 모델, 새 CLI/채팅 진입점과 실모델 판단 품질은 아직 검증되지 않았다.

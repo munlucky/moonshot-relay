@@ -924,7 +924,7 @@ export class RunStore {
     const ts = nowIso();
     this.runTransaction(() => {
       this.db.prepare('UPDATE clarification_questions SET answer_text = ?, answered_at = ? WHERE question_id = ?').run(input.answerText, ts, input.questionId);
-      this.db.prepare("UPDATE runs SET status = 'running', halt_reason = NULL, needs_jev_on_resume = 0, pending_question_id = NULL, updated_at = ? WHERE run_id = ?").run(ts, input.runId);
+      this.db.prepare("UPDATE runs SET status = 'running', halt_reason = NULL, needs_jev_on_resume = 1, pending_question_id = NULL, updated_at = ? WHERE run_id = ?").run(ts, input.runId);
     });
   }
 
