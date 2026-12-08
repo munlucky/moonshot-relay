@@ -36,6 +36,19 @@ export interface AgyWorkerAdapterOptions {
   spawnProcess?: SpawnAppServerFn;
 }
 
+const READ_ONLY_AGY_SETTINGS = Object.freeze({
+  toolPermission: 'always-proceed',
+  permissions: {
+    deny: [
+      'write_file(*)',
+      'command(*)',
+      'execute_url(*)',
+      'download_url(*)',
+      'mcp(*)',
+    ],
+  },
+});
+
 const parseAgyUsage = (rawUsage: RecordValue | null): WorkerUsage | null => {
   if (!rawUsage) return null;
   const inputTokens = toNonNegInt(rawUsage.input_tokens);
@@ -46,6 +59,29 @@ const parseAgyUsage = (rawUsage: RecordValue | null): WorkerUsage | null => {
     ? inputTokens + (cachedInputTokens ?? 0)
     : totalTokens;
   return { inputTokens, cachedInputTokens, outputTokens, contextTokens };
+};
+
+const formatDeniedActions = (rawDenied: unknown): string | null => {
+  if (!Array.isArray(rawDenied) || rawDenied.length === 0) return null;
+  const labels: string[] = [];
+  for (const entry of rawDenied) {
+    const strEntry = asNonEmptyString(entry);
+    if (strEntry) {
+      labels.push(strEntry);
+      continue;
+    }
+    const rec = asRecord(entry);
+    if (!rec) continue;
+    const action = asNonEmptyString(rec.action);
+    const displayName = asNonEmptyString(rec.display_name);
+    const toolName = asNonEmptyString(rec.tool_name);
+    const reason = asNonEmptyString(rec.reason);
+    const base = action && displayName
+      ? `${action} (${displayName})`
+      : action ?? displayName ?? toolName ?? 'unknown_action';
+    labels.push(reason ? `${base}: ${reason}` : base);
+  }
+  return labels.length > 0 ? labels.join(', ') : 'unknown_action';
 };
 
 const handleAgyEvent = (event: RecordValue, state: NdjsonCliTurnState): void => {
@@ -76,22 +112,32 @@ const handleAgyEvent = (event: RecordValue, state: NdjsonCliTurnState): void => 
     }
 
     const structured = asRecord(res?.structured_output);
+    const deniedSummary = formatDeniedActions(res?.denied_actions);
+    const rawStatus = asNonEmptyString(res?.status)?.toUpperCase();
+    const resError = asNonEmptyString(res?.error);
+    const blockedByHeadlessDenied = deniedSummary !== null && !structured;
+
     if (structured) {
       state.finalMessageText = JSON.stringify(structured);
-    } else if (typeof res?.response === 'string' && res.response.trim().length > 0) {
+    } else if (!blockedByHeadlessDenied && typeof res?.response === 'string' && res.response.trim().length > 0) {
       state.finalMessageText = res.response.trim();
     }
 
-    const rawStatus = asNonEmptyString(res?.status)?.toUpperCase();
-    const resError = asNonEmptyString(res?.error);
-    if (rawStatus === 'SUCCESS' && resError === null) {
+    if (rawStatus === 'SUCCESS' && resError === null && !blockedByHeadlessDenied) {
       state.resultStatus = 'completed';
     } else {
       state.resultStatus = 'failed';
-      state.executionError = state.executionError ?? {
-        code: normalizeErrorCode(asNonEmptyString(res?.finished_reason), 'agy_turn_failed'),
-        message: resError ?? asNonEmptyString(res?.response) ?? 'Agy turn failed',
-      };
+      state.executionError = state.executionError ?? (
+        blockedByHeadlessDenied && resError === null
+          ? {
+              code: 'agy_permission_denied',
+              message: `Agy headless mode denied required action(s): ${deniedSummary}`,
+            }
+          : {
+              code: normalizeErrorCode(asNonEmptyString(res?.finished_reason), 'agy_turn_failed'),
+              message: resError ?? asNonEmptyString(res?.response) ?? 'Agy turn failed',
+            }
+      );
     }
   }
 };
@@ -183,14 +229,24 @@ export class AgyWorkerAdapter implements WorkerAdapter, ReadOnlyStructuredRunner
     const args: string[] = [
       ...(this.options.args ?? []),
       '--output-format', 'stream-json',
-      '--disable-slash-commands',
       '--json-schema', JSON.stringify(input.outputSchema),
     ];
 
     if (input.readOnly) {
-      args.push('--mode', 'plan');
+      // Do not pass --disable-slash-commands here because `agy --mode plan` relies on
+      // system `/plan` expansion and warns/no-ops when slash commands are disabled.
+      // Pair `--mode plan` with session-scoped `--settings` so runtime deny rules block
+      // file writes/commands without triggering interactive headless permission prompts.
+      args.push(
+        '--mode', 'plan',
+        '--settings', JSON.stringify(READ_ONLY_AGY_SETTINGS),
+      );
     } else {
-      args.push('--mode', 'auto', '--dangerously-skip-permissions');
+      args.push(
+        '--disable-slash-commands',
+        '--mode', 'auto',
+        '--dangerously-skip-permissions',
+      );
       const resumeId = asNonEmptyString(input.resumeConversationId);
       if (resumeId) args.push('--conversation', resumeId);
     }

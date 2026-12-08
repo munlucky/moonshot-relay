@@ -120,6 +120,42 @@ test('ClaudeWorkerAdapter: stream-json worker turn, resume, read-only Jev, and i
       });
       return;
     }
+    if (mode === 'denied_empty') {
+      send({
+        event: 'result',
+        result: {
+          conversation_id: 'agy-denied-1',
+          status: 'SUCCESS',
+          response: '',
+          denied_actions: [{ action: 'command', display_name: 'Bash' }],
+        },
+      });
+      return;
+    }
+    if (mode === 'denied_prose') {
+      send({
+        event: 'result',
+        result: {
+          conversation_id: 'agy-denied-2',
+          status: 'SUCCESS',
+          response: 'I will check git status first.',
+          denied_actions: [{ action: 'command', display_name: 'Bash' }],
+        },
+      });
+      return;
+    }
+    if (mode === 'denied_with_structured') {
+      send({
+        event: 'result',
+        result: {
+          conversation_id: 'agy-denied-3',
+          status: 'SUCCESS',
+          structured_output: { status: 'ready', summary: 'Completed despite blocked optional call' },
+          denied_actions: [{ action: 'command', display_name: 'Bash' }],
+        },
+      });
+      return;
+    }
     if (mode === 'hang') {
         setTimeout(() => {}, 10000);
       }
@@ -280,6 +316,42 @@ test('AgyWorkerAdapter: stream-json worker turn, conversation resume, read-only 
       });
       return;
     }
+    if (mode === 'denied_empty') {
+      send({
+        event: 'result',
+        result: {
+          conversation_id: 'agy-denied-1',
+          status: 'SUCCESS',
+          response: '',
+          denied_actions: [{ action: 'command', display_name: 'Bash' }],
+        },
+      });
+      return;
+    }
+    if (mode === 'denied_prose') {
+      send({
+        event: 'result',
+        result: {
+          conversation_id: 'agy-denied-2',
+          status: 'SUCCESS',
+          response: 'I will check git status first.',
+          denied_actions: [{ action: 'command', display_name: 'Bash' }],
+        },
+      });
+      return;
+    }
+    if (mode === 'denied_with_structured') {
+      send({
+        event: 'result',
+        result: {
+          conversation_id: 'agy-denied-3',
+          status: 'SUCCESS',
+          structured_output: { status: 'ready', summary: 'Completed despite blocked optional call' },
+          denied_actions: [{ action: 'command', display_name: 'Bash' }],
+        },
+      });
+      return;
+    }
     if (mode === 'hang') {
       setTimeout(() => {}, 10000);
     }
@@ -337,7 +409,80 @@ test('AgyWorkerAdapter: stream-json worker turn, conversation resume, read-only 
   });
   assert.equal(decision.action, 'continue_session');
   const jRecorded = JSON.parse(await readFile(jevLog, 'utf8')) as { cliArgs: string[] };
+  assert.ok(jRecorded.cliArgs.includes('--mode'));
   assert.ok(jRecorded.cliArgs.includes('plan'));
+  assert.ok(!jRecorded.cliArgs.includes('--disable-slash-commands'));
+  assert.ok(!jRecorded.cliArgs.includes('--dangerously-skip-permissions'));
+  const settingsFlagIndex = jRecorded.cliArgs.indexOf('--settings');
+  assert.ok(settingsFlagIndex >= 0 && settingsFlagIndex + 1 < jRecorded.cliArgs.length);
+  const parsedJevSettings = JSON.parse(jRecorded.cliArgs[settingsFlagIndex + 1]!) as {
+    toolPermission?: string;
+    permissions?: { deny?: string[] };
+  };
+  assert.equal(parsedJevSettings.toolPermission, 'always-proceed');
+  assert.deepEqual(parsedJevSettings.permissions?.deny, [
+    'write_file(*)',
+    'command(*)',
+    'execute_url(*)',
+    'download_url(*)',
+    'mcp(*)',
+  ]);
+
+  const deniedEmptyLog = path.join(dir, 'agy-denied-empty.json');
+  const deniedEmptyJudge = new CodexJevJudge({
+    runner: new AgyWorkerAdapter({
+      executable: process.execPath,
+      args: [mockPath, deniedEmptyLog, 'denied_empty'],
+    }),
+  });
+  await assert.rejects(
+    () => deniedEmptyJudge.judge({
+      runId: 'a-denied-empty',
+      worktreePath: dir,
+      context: {
+        target: 'jev',
+        contract,
+        activeSlice: contract.slices[0]!,
+        completedSliceIds: [],
+        startBaselineSha: 'aaa',
+        verifiedCheckpointSha: null,
+        conditionalNotes: [],
+        directive: 'Decide',
+      },
+    }),
+    /jev_judge_call_failed:agy_permission_denied:.*command \(Bash\)/,
+  );
+
+  const deniedProseLog = path.join(dir, 'agy-denied-prose.json');
+  const deniedProseAdapter = new AgyWorkerAdapter({
+    executable: process.execPath,
+    args: [mockPath, deniedProseLog, 'denied_prose'],
+  });
+  const deniedProseOut = await deniedProseAdapter.runStructuredReadOnlyTurn({
+    runId: 'a-denied-prose',
+    cwd: dir,
+    prompt: 'Decide',
+    outputSchema: { type: 'object' },
+  });
+  assert.equal(deniedProseOut.ok, false);
+  assert.equal(deniedProseOut.status, 'failed');
+  assert.equal(deniedProseOut.rawText, null);
+  assert.equal(deniedProseOut.error?.code, 'agy_permission_denied');
+  assert.match(deniedProseOut.error?.message ?? '', /command \(Bash\)/);
+
+  const deniedStructuredLog = path.join(dir, 'agy-denied-structured.json');
+  const deniedStructuredAdapter = new AgyWorkerAdapter({
+    executable: process.execPath,
+    args: [mockPath, deniedStructuredLog, 'denied_with_structured'],
+  });
+  const deniedStructuredOut = await deniedStructuredAdapter.runTurn({
+    runId: 'a-denied-structured',
+    cwd: dir,
+    prompt: 'Finish',
+  });
+  assert.equal(deniedStructuredOut.status, 'completed');
+  assert.equal(deniedStructuredOut.signalStatus, 'valid');
+  assert.equal(deniedStructuredOut.signal?.summary, 'Completed despite blocked optional call');
 
   const errLog = path.join(dir, 'agy-err.json');
   const errAdapter = new AgyWorkerAdapter({
