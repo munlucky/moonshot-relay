@@ -422,6 +422,19 @@ export class RunStore {
           )
         `);
 
+        // Carry existing Jev decisions into the new single authority before the column
+        // that held them is dropped. source_attempt_id keeps the original link, so resume
+        // point selection still finds the attempt each decision was judged on. Past call
+        // chains were never recorded, so parent_call_id stays NULL rather than guessed.
+        this.db.exec(`
+          INSERT INTO decision_calls (call_id,run_id,kind,source_attempt_id,parent_call_id,
+            trigger,model,effort,decision_json,created_at)
+          SELECT 'call-migrated-' || attempt_id, run_id, 'jev', attempt_id, NULL,
+            'migrated_legacy_decision', NULL, NULL, jev_decision_json, created_at
+          FROM attempts
+          WHERE jev_decision_json IS NOT NULL
+        `);
+
         this.db.exec(`CREATE TABLE attempts_new (${ATTEMPTS_COLS})`);
         this.db.exec(`
           INSERT INTO attempts_new (attempt_id,run_id,slice_id,attempt_number,thread_id,turn_id,
@@ -611,18 +624,23 @@ export class RunStore {
   recordJevDecision(input: RecordJevDecisionInput): void {
     const ts = nowIso();
     this.runTransaction(() => {
-      this.db.prepare(
-        'UPDATE decision_calls SET decision_json = ? WHERE call_id = ?'
-      ).run(JSON.stringify(input.decision), input.callId);
-      this.db.prepare(
-        'UPDATE runs SET last_jev_report_json = ?, needs_jev_on_resume = 0, updated_at = ? WHERE run_id = ?'
-      ).run(JSON.stringify(input.lastJevReport), ts, input.runId);
-      if (input.sourceAttemptId) {
-        this.db.prepare(
-          'UPDATE attempts SET restore_action = ?, restored_to_sha = ? WHERE attempt_id = ?'
-        ).run(input.restoreAction, input.restoredToSha, input.sourceAttemptId);
-      }
+      this.closeJevCallWithDecision(input, ts);
     });
+  }
+
+  /** Single write path for closing a prepared call with its decision. Callers own the transaction. */
+  private closeJevCallWithDecision(input: RecordJevDecisionInput, ts: string): void {
+    this.db.prepare(
+      'UPDATE decision_calls SET decision_json = ? WHERE call_id = ?'
+    ).run(JSON.stringify(input.decision), input.callId);
+    this.db.prepare(
+      'UPDATE runs SET last_jev_report_json = ?, needs_jev_on_resume = 0, updated_at = ? WHERE run_id = ?'
+    ).run(JSON.stringify(input.lastJevReport), ts, input.runId);
+    if (input.sourceAttemptId) {
+      this.db.prepare(
+        'UPDATE attempts SET restore_action = ?, restored_to_sha = ? WHERE attempt_id = ?'
+      ).run(input.restoreAction, input.restoredToSha, input.sourceAttemptId);
+    }
   }
 
   recordVerifications(records: readonly RecordVerificationInput[]): void {
@@ -850,6 +868,10 @@ export class RunStore {
       'SELECT * FROM clarification_questions WHERE question_id = ?',
     ).get(questionId) as SqlRow | undefined;
     if (!row) return null;
+    return this.mapClarificationRow(row);
+  }
+
+  private mapClarificationRow(row: SqlRow): ClarificationQuestionRecord {
     return {
       questionId: String(row.question_id), runId: String(row.run_id),
       sourceAttemptId: strOrNull(row.source_attempt_id), sourceCallId: strOrNull(row.source_call_id),
@@ -867,13 +889,34 @@ export class RunStore {
     return row ? strOrNull(row.source_attempt_id) : null;
   }
 
-  addClarificationQuestion(input: {
-    runId: string; questionId: string; sourceAttemptId: string | null; sourceCallId: string | null; questionText: string;
+  /**
+   * The answered exchange a resuming Jev call must still see. Read from the ledger on every
+   * Jev-bound resume path, so an answer survives later halts (judge unavailable, budget)
+   * instead of living only in the directive built when the answer arrived.
+   */
+  getLatestAnsweredClarification(runId: string): ClarificationQuestionRecord | null {
+    const row = this.db.prepare(
+      'SELECT * FROM clarification_questions WHERE run_id = ? AND answer_text IS NOT NULL ' +
+      'ORDER BY answered_at DESC, rowid DESC LIMIT 1',
+    ).get(runId) as SqlRow | undefined;
+    if (!row) return null;
+    return this.mapClarificationRow(row);
+  }
+
+  /**
+   * One transaction for the whole `ask_user` outcome: close the judgment call, record the
+   * question, and move the run to its waiting state. Split across transactions, an
+   * interruption could leave a recorded decision with no question, or a question on a run
+   * still marked running.
+   */
+  recordAskUserDecision(input: RecordJevDecisionInput & {
+    questionId: string; questionText: string;
   }): void {
     const ts = nowIso();
     this.runTransaction(() => {
-      this.db.prepare('INSERT INTO clarification_questions (question_id,run_id,source_attempt_id,source_call_id,question_text,created_at) VALUES (?,?,?,?,?,?)').run(input.questionId, input.runId, input.sourceAttemptId, input.sourceCallId, input.questionText, ts);
-      this.db.prepare('UPDATE runs SET pending_question_id = ?, pending_prompt = NULL, updated_at = ? WHERE run_id = ?').run(input.questionId, ts, input.runId);
+      this.closeJevCallWithDecision(input, ts);
+      this.db.prepare('INSERT INTO clarification_questions (question_id,run_id,source_attempt_id,source_call_id,question_text,created_at) VALUES (?,?,?,?,?,?)').run(input.questionId, input.runId, input.sourceAttemptId, input.callId, input.questionText, ts);
+      this.db.prepare("UPDATE runs SET status = 'paused_clarification', halt_reason = 'clarification_requested', pending_question_id = ?, pending_prompt = NULL, updated_at = ? WHERE run_id = ?").run(input.questionId, ts, input.runId);
     });
   }
 

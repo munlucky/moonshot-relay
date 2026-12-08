@@ -527,9 +527,11 @@ test('Answer and source-attempt linkage survive consecutive paused_judge_unavail
   const persistQuestion = 'Which output format should be used?';
   const persistAnswer = 'USE-JSON';
   let judgeCallCount = 0;
+  const judgeDirectives: string[] = [];
   const judge: JevJudge = {
     async judge(input): Promise<JevDecision> {
       judgeCallCount += 1;
+      judgeDirectives.push(input.context.directive);
       if (judgeCallCount === 1) {
         return { action: 'ask_user', question: persistQuestion };
       }
@@ -604,4 +606,24 @@ test('Answer and source-attempt linkage survive consecutive paused_judge_unavail
   assert.equal(afterDone!.questionText, persistQuestion, 'question text preserved at end');
   assert.equal(afterDone!.answerText, persistAnswer, 'answer text preserved at end');
   assert.equal(afterDone!.sourceAttemptId, sourceAttemptId, 'sourceAttemptId preserved at end');
+
+  // Surviving in storage is not enough: every Jev call after the answer must actually receive
+  // the exchange. Calls 3 and 4 resume from paused_judge_unavailable, a different path than the
+  // one that delivered the answer, and previously rebuilt the directive without it.
+  assert.ok(
+    judgeDirectives[1]?.includes(persistQuestion) && judgeDirectives[1]?.includes(persistAnswer),
+    'answer_received judgment input must carry the question and answer',
+  );
+  for (const callIndex of [2, 3]) {
+    const directive = judgeDirectives[callIndex];
+    assert.ok(directive, `judge call ${callIndex + 1} must have run`);
+    assert.ok(
+      directive!.includes(persistQuestion),
+      `judge call ${callIndex + 1} input must still carry the question after a halt`,
+    );
+    assert.ok(
+      directive!.includes(persistAnswer),
+      `judge call ${callIndex + 1} input must still carry the answer after a halt`,
+    );
+  }
 });

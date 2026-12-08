@@ -445,6 +445,69 @@ test('RunStore migration: migrates v1 (with jev_decision_json) to v2, removes co
   assert.ok(tableRow, 'decision_calls table must exist after v2 migration');
 });
 
+test('RunStore migration: carries existing jev_decision_json into decision_calls with its source attempt', async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'relay-mig-carry-'));
+  const dbPath = path.join(dir, 'relay.sqlite');
+  t.after(() => safeRm(dir));
+
+  const db = new DatabaseSync(dbPath);
+  db.exec(OLD_SCHEMA_NO_AGENT);
+  db.exec("ALTER TABLE runs ADD COLUMN agent TEXT NOT NULL DEFAULT 'codex'");
+  db.exec('ALTER TABLE runs ADD COLUMN pending_question_id TEXT');
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS clarification_questions (
+      question_id TEXT PRIMARY KEY, run_id TEXT NOT NULL,
+      source_attempt_id TEXT, source_call_id TEXT,
+      question_text TEXT NOT NULL, answer_text TEXT, answered_at TEXT,
+      created_at TEXT NOT NULL,
+      FOREIGN KEY (run_id) REFERENCES runs(run_id) ON DELETE CASCADE
+    )
+  `);
+  db.exec('PRAGMA user_version = 1');
+  insertOldRun(db, 'r-carry');
+  insertSlice(db, 'r-carry');
+  // Two attempts: only the earlier one carries a recorded Jev decision, so the resume point
+  // must resolve to it rather than to the newest attempt.
+  insertAttempt(db, 'r-carry', 'a-judged');
+  db.prepare(`
+    INSERT INTO attempts (attempt_id, run_id, slice_id, attempt_number,
+      turn_status, turn_settled, signal_status, restore_action, created_at)
+    VALUES ('a-newer', 'r-carry', 's1', 2, 'completed', 1, 'ok', 'none', '2024-01-02T00:00:00.000Z')
+  `).run();
+  db.prepare('UPDATE attempts SET jev_decision_json = ? WHERE attempt_id = ?').run(
+    JSON.stringify({ action: 'continue_session', directive: 'keep going', note: null }),
+    'a-judged',
+  );
+  db.close();
+
+  const store = new RunStore(dbPath);
+  t.after(() => store.close());
+
+  const snap = store.getRunSnapshot('r-carry');
+  assert.ok(snap);
+  assert.equal(snap.attempts.length, 2, 'both attempts survive the rebuild');
+
+  const checkDb = new DatabaseSync(dbPath);
+  const rows = checkDb.prepare('SELECT * FROM decision_calls WHERE run_id = ?').all('r-carry') as Array<Record<string, unknown>>;
+  checkDb.close();
+
+  assert.equal(rows.length, 1, 'the existing decision must be carried, not dropped');
+  const carried = rows[0]!;
+  assert.equal(carried.source_attempt_id, 'a-judged', 'source link to the judged attempt is preserved');
+  assert.equal(carried.parent_call_id, null, 'past call chains are not invented');
+  assert.equal(carried.created_at, '2024-01-01T00:00:00.000Z', 'original timestamp is preserved');
+  assert.deepEqual(
+    JSON.parse(String(carried.decision_json)),
+    { action: 'continue_session', directive: 'keep going', note: null },
+    'decision payload is carried verbatim',
+  );
+  assert.equal(
+    store.getLastJevDecisionSourceAttemptId('r-carry'),
+    'a-judged',
+    'resume point selection still finds the judged attempt after migration',
+  );
+});
+
 test('RunStore: prepareJevCall + recordJevDecision stores decision_calls, updates last_jev_report, and respects sourceAttemptId for resume point selection', async (t) => {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'relay-decision-calls-'));
   const store = new RunStore(path.join(dir, 'relay.sqlite'));

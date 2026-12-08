@@ -135,6 +135,21 @@ const toCheckSummaries = (
   stderrExcerpt: c.stderrExcerpt,
 }));
 
+/**
+ * The one rendering of an answered question for Jev input, used by every resume path so the
+ * exchange reads the same whether the answer just arrived or a later halt intervened.
+ */
+const clarificationFactFrom = (
+  record: { questionText: string; answerText: string | null } | null,
+): string[] | null => {
+  if (!record || record.answerText === null) return null;
+  return [
+    'Clarification resolved:',
+    `Question asked to user: ${record.questionText}`,
+    `User answer: ${record.answerText}`,
+  ];
+};
+
 const MAX_REPORTED_DIRTY_PATHS = 10;
 
 /**
@@ -450,15 +465,19 @@ export class LoopRunner {
         // Still waiting on the user: preserving changes does not consume the pending question.
         return this.buildResult(run.runId, 0, null);
       }
-      let questionText: string | null = null;
       if (run.pendingQuestionId) {
-        questionText = this.store.getClarificationQuestion(run.pendingQuestionId)?.questionText ?? null;
         this.store.recordClarificationAnswer({
           runId: run.runId, questionId: run.pendingQuestionId, answerText: answer,
         });
       } else {
         this.store.updateRunState({ runId: run.runId, status: 'running', haltReason: null });
       }
+      // Read the exchange back from the ledger, the same source later resumes use, so the
+      // answer reaching Jev never depends on which resume path delivered it. Runs stored
+      // before the question ledger existed keep the answer passed on this invocation.
+      const clarificationFact = clarificationFactFrom(
+        this.store.getLatestAnsweredClarification(run.runId),
+      ) ?? ['User clarification received:', answer];
       const isFinalGateAnswer = run.executionPhase === 'final_gate';
       pendingJev = {
         trigger: isFinalGateAnswer ? 'final_acceptance_review' : 'answer_received',
@@ -473,9 +492,7 @@ export class LoopRunner {
         rawWorkerMessage: pausingAttempt?.signals.rawMessage ?? null,
         contextTokens: pausingAttempt?.facts.usage?.contextTokens ?? null,
         directive: [
-          ...(questionText
-            ? ['Clarification resolved:', `Question asked to user: ${questionText}`, `User answer: ${answer}`]
-            : ['User clarification received:', answer]),
+          ...clarificationFact,
           ...(treeBasisFact ? ['', treeBasisFact] : []),
           '',
           isFinalGateAnswer
@@ -499,6 +516,11 @@ export class LoopRunner {
         needsJevOnResume: false,
       });
       const isFinalAcceptanceResume = run.executionPhase === 'final_gate';
+      // A halt after the answer arrived (judge unavailable, budget) must not drop the
+      // exchange: it stays the latest fact Jev judged on, so read it from the ledger here too.
+      const answeredClarification = clarificationFactFrom(
+        this.store.getLatestAnsweredClarification(run.runId),
+      );
       pendingJev = {
         trigger: isFinalAcceptanceResume
           ? 'final_acceptance_review'
@@ -518,6 +540,9 @@ export class LoopRunner {
         rawWorkerMessage: pausingAttempt?.signals.rawMessage ?? null,
         contextTokens: pausingAttempt?.facts.usage?.contextTokens ?? null,
         directive: [
+          // This branch joins with spaces; keep the exchange on its own lines so the
+          // answer's end stays unambiguous next to the following facts.
+          ...(answeredClarification ? [`${answeredClarification.join('\n')}\n`] : []),
           ...(treeBasisFact ? [treeBasisFact] : []),
           ...(isFinalAcceptanceResume
             ? [
@@ -1300,19 +1325,12 @@ export class LoopRunner {
     }
 
     if (decision.action === 'ask_user') {
-      this.store.recordJevDecision({ ...baseCall, restoreAction: 'none', restoredToSha: null });
-      const questionId = `${input.runId}-q-${crypto.randomUUID().slice(0, 8)}`;
-      this.store.addClarificationQuestion({
-        runId: input.runId,
-        questionId,
-        sourceAttemptId: input.request.attemptId ?? null,
-        sourceCallId: baseCall.callId,
+      this.store.recordAskUserDecision({
+        ...baseCall,
+        restoreAction: 'none',
+        restoredToSha: null,
+        questionId: `${input.runId}-q-${crypto.randomUUID().slice(0, 8)}`,
         questionText: decision.question,
-      });
-      this.store.updateRunState({
-        runId: input.runId,
-        status: 'paused_clarification',
-        haltReason: 'clarification_requested',
       });
       return { continueLoop: false, decision };
     }
