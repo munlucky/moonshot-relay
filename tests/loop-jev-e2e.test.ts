@@ -216,6 +216,8 @@ test('E2E 2: Worker question is triaged by Jev first (self-resolved via continue
     },
   };
 
+  const e2eQuestion = 'Should greeting.txt output plain text instead of JSON?';
+  const e2eAnswer = 'Yes';
   let jevCall = 0;
   const jevJudge: JevJudge = {
     async judge(input) {
@@ -223,13 +225,24 @@ test('E2E 2: Worker question is triaged by Jev first (self-resolved via continue
       if (input.context.trigger === 'final_acceptance_review') {
         return { action: 'approve_completion', summary: 'greeting.txt verified.' };
       }
+      if (input.context.trigger === 'answer_received') {
+        return {
+          action: 'continue_session',
+          directive: [
+            'Clarification resolved:',
+            `Question asked to user: ${e2eQuestion}`,
+            `User answer: ${e2eAnswer}`,
+            'Continue implementing greeting.txt with plain text.',
+          ].join('\n'),
+        };
+      }
       assert.equal(input.context.trigger, 'worker_question');
       if (jevCall === 1) {
         // Resolved directly from contract without pausing!
         return { action: 'continue_session', directive: 'Yes, SOT specifies greeting.txt must contain hello.' };
       }
       // Genuine user judgment required — Jev asks a distinct question from the worker's wording
-      return { action: 'ask_user', question: 'Should greeting.txt output plain text instead of JSON?' };
+      return { action: 'ask_user', question: e2eQuestion };
     },
   };
 
@@ -247,17 +260,17 @@ test('E2E 2: Worker question is triaged by Jev first (self-resolved via continue
 
   const completed = await runner.resumeRun({
     runId: 'e2e-question',
-    clarificationAnswer: 'Yes',
+    clarificationAnswer: e2eAnswer,
   });
   assert.equal(completed.status, 'completed');
   assert.equal(completed.workerTurnsExecuted, 1);
-  // Scenario A: Next worker prompt MUST contain both Jev's exact question AND the short user answer
+  // answer_received Jev rejudgment: worker prompt MUST contain both question and user answer via Jev directive
   const resumedWorkerPrompt = seenPrompts[2] ?? '';
   assert.ok(
-    resumedWorkerPrompt.includes('Should greeting.txt output plain text instead of JSON?'),
+    resumedWorkerPrompt.includes(e2eQuestion),
     'Resumed worker prompt must include the exact question Jev asked the user',
   );
-  assert.ok(resumedWorkerPrompt.includes('Yes'), 'Resumed worker prompt must include the user answer');
+  assert.ok(resumedWorkerPrompt.includes(e2eAnswer), 'Resumed worker prompt must include the user answer');
 });
 
 test('E2E 4: pause_blocked resume routes through Jev with block reason (continue_session and stay paused_blocked)', async (t) => {

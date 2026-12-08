@@ -480,6 +480,19 @@ test('FinalGate unsettled resume (--confirm-settled) -> Jev ask_user -> resume -
       async judge(input) {
         jevCalls += 1;
         if (input.context.trigger === 'final_acceptance_review') {
+          // Q&A context: directive includes the clarification before re-inspect
+          if (input.context.directive?.includes('Clarification resolved:')) {
+            events.push('jev:final_acceptance_review:qa');
+            return {
+              action: 'continue_session',
+              directive: [
+                'Clarification resolved.',
+                `Question asked to user: ${jevQuestion}`,
+                `User answer: ${userAnswer}`,
+                'Append the audit trailer line to value.txt as requested.',
+              ].join('\n'),
+            };
+          }
           events.push('jev:approve_completion');
           return { action: 'approve_completion', summary: 'Audit trailer verified.' };
         }
@@ -522,7 +535,7 @@ test('FinalGate unsettled resume (--confirm-settled) -> Jev ask_user -> resume -
   assert.equal(workerRequests.length, 1);
   assert.equal(jevCalls, 1);
 
-  // 4. Resume with short user answer -> must execute worker with question+answer and reactivated slice, then slice verify -> final_gate -> completed
+  // 4. Resume with answer -> Jev rejudgment (answer_received) -> worker with Jev directive -> slice verify -> final_gate -> completed
   events.push('user:answer');
   const completed = await runner.resumeRun({
     runId: 'run-fg-ask',
@@ -532,13 +545,14 @@ test('FinalGate unsettled resume (--confirm-settled) -> Jev ask_user -> resume -
   assert.equal(completed.status, 'completed');
   assert.equal(completed.landed, true);
   assert.equal(completed.workerTurnsExecuted, 1, 'Worker must execute after clarification answer during final_gate');
-  assert.equal(jevCalls, 2, '1 ask_user + 1 final_acceptance_review (no extra Jev call to forward user answer)');
+  assert.equal(jevCalls, 3, '1 ask_user + 1 final_acceptance_review(qa) + 1 final_acceptance_review(clean)');
   assert.deepEqual(events, [
     'worker:1',
     'verify:slice',
     'verify:final_gate',
     'jev:ask_user:1',
     'user:answer',
+    'jev:final_acceptance_review:qa',
     'worker:2',
     'verify:slice',
     'verify:final_gate',
@@ -546,8 +560,8 @@ test('FinalGate unsettled resume (--confirm-settled) -> Jev ask_user -> resume -
   ]);
 
   const worker2Prompt = workerRequests[1]?.prompt ?? '';
-  assert.ok(worker2Prompt.includes(jevQuestion), 'Worker prompt must include Jev question');
-  assert.ok(worker2Prompt.includes(userAnswer), 'Worker prompt must include user answer');
+  assert.ok(worker2Prompt.includes(jevQuestion), 'Worker prompt must include Jev question via Jev directive');
+  assert.ok(worker2Prompt.includes(userAnswer), 'Worker prompt must include user answer via Jev directive');
   assert.ok(worker2Prompt.includes('- Slice: s1'), 'Worker prompt must show reactivated slice s1 as active target');
   assert.ok(worker2Prompt.includes('- Completed Slices: (none)'), 'Reactivated slice s1 must not be listed as completed');
   assert.equal(
