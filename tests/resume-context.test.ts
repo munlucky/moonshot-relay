@@ -123,13 +123,25 @@ test('Dirty-tree resume with an answer preserves changes AND delivers the answer
     },
   };
 
+  const rcQuestion = 'Which approach should the worker take?';
+  const rcAnswer = 'USE-APPROACH-B';
   let jevCalls = 0;
   const judge: JevJudge = {
-    async judge(): Promise<JevDecision> {
+    async judge(input): Promise<JevDecision> {
       jevCalls += 1;
-      return jevCalls === 1
-        ? { action: 'ask_user', question: 'Which approach should the worker take?' }
-        : { action: 'pause_blocked', reason: 'stop-after-answer' };
+      if (jevCalls === 1) return { action: 'ask_user', question: rcQuestion };
+      if (input.context.trigger === 'answer_received') {
+        return {
+          action: 'continue_session',
+          directive: [
+            'Clarification resolved:',
+            `Question asked to user: ${rcQuestion}`,
+            `User answer: ${rcAnswer}`,
+            'Continue implementing.',
+          ].join('\n'),
+        };
+      }
+      return { action: 'pause_blocked', reason: 'stop-after-answer' };
     },
   };
 
@@ -156,21 +168,20 @@ test('Dirty-tree resume with an answer preserves changes AND delivers the answer
 
   const answered = await runner.resumeRun({
     runId: 'rc-answer',
-    clarificationAnswer: 'USE-APPROACH-B',
+    clarificationAnswer: rcAnswer,
   });
-  assert.equal(workerPrompts.length, 2, 'the answer must reach a worker turn');
+  assert.equal(workerPrompts.length, 2, 'the answer must reach a worker turn via Jev rejudgment');
   const resumedPrompt = workerPrompts[1] ?? '';
   for (const needle of [
-    'USE-APPROACH-B',
-    'Which approach should the worker take?',
-    'preserved in a recovery commit',
+    rcAnswer,
+    rcQuestion,
     'Verification Mutated Paths: generated.txt',
     MUTATING_CMD,
   ]) {
     assert.ok(resumedPrompt.includes(needle), `Expected resumed worker prompt to include: ${needle}`);
   }
   assert.equal(answered.status, 'paused_blocked');
-  assert.equal(jevCalls, 2);
+  assert.equal(jevCalls, 3, '1 ask_user + 1 answer_received rejudgment + 1 pause_blocked');
 });
 
 test('Resume without an answer preserves changes but keeps the question pending, and later answers still carry the pausing attempt facts', async (t) => {
@@ -186,13 +197,25 @@ test('Resume without an answer preserves changes but keeps the question pending,
     },
   };
 
+  const noaQuestion = 'Confirm the storage format?';
+  const noaAnswer = 'USE-JSON-LINES';
   let jevCalls = 0;
   const judge: JevJudge = {
-    async judge(): Promise<JevDecision> {
+    async judge(input): Promise<JevDecision> {
       jevCalls += 1;
-      return jevCalls === 1
-        ? { action: 'ask_user', question: 'Confirm the storage format?' }
-        : { action: 'pause_blocked', reason: 'stop-after-answer' };
+      if (jevCalls === 1) return { action: 'ask_user', question: noaQuestion };
+      if (input.context.trigger === 'answer_received') {
+        return {
+          action: 'continue_session',
+          directive: [
+            'Clarification resolved:',
+            `Question asked to user: ${noaQuestion}`,
+            `User answer: ${noaAnswer}`,
+            'Continue implementing.',
+          ].join('\n'),
+        };
+      }
+      return { action: 'pause_blocked', reason: 'stop-after-answer' };
     },
   };
 
@@ -224,23 +247,22 @@ test('Resume without an answer preserves changes but keeps the question pending,
   );
   assert.equal(stillPaused.snapshot.attempts.length, 2);
 
-  // Answering later: the current tree basis must be the recovery commit (actual HEAD) while
-  // the facts still describe the pausing worker attempt.
+  // Answering later: the current tree basis (recovery commit) is reflected via lastAttemptCommitSha,
+  // and the pausing attempt facts (mutated paths, verification checks, context tokens) are preserved.
   const headAfterPreserve = git(worktreePath, ['rev-parse', 'HEAD']);
   const answered = await runner.resumeRun({
     runId: 'rc-noanswer',
-    clarificationAnswer: 'USE-JSON-LINES',
+    clarificationAnswer: noaAnswer,
   });
   assert.equal(workerPrompts.length, 2);
   const resumedPrompt = workerPrompts[1] ?? '';
   for (const needle of [
-    'USE-JSON-LINES',
-    'Confirm the storage format?',
+    noaAnswer,
+    noaQuestion,
     'Verification Mutated Paths: generated.txt',
     MUTATING_CMD,
     'Observed Context Tokens: 4000',
     `Last Attempt Commit SHA: ${headAfterPreserve}`,
-    `The current worktree is at commit ${headAfterPreserve}`,
   ]) {
     assert.ok(resumedPrompt.includes(needle), `Expected resumed worker prompt to include: ${needle}`);
   }
@@ -487,6 +509,121 @@ test('Repeated blocked resumes keep the original observations: the Jev decision 
       context.contextTokens,
       4_000,
       `Jev input ${idx + 1} must keep the observed context usage`,
+    );
+  }
+});
+
+test('Answer and source-attempt linkage survive consecutive paused_judge_unavailable halts', async (t) => {
+  const env = await createEnv('relay-rc-answer-persist');
+  t.after(() => disposeEnv(env));
+
+  const adapter: WorkerAdapter = {
+    async runTurn(req: WorkerTurnRequest): Promise<WorkerTurnOutcome> {
+      await writeFile(path.join(req.cwd, 'value.txt'), 'done');
+      return readyOutcome(req, 1);
+    },
+  };
+
+  const persistQuestion = 'Which output format should be used?';
+  const persistAnswer = 'USE-JSON';
+  let judgeCallCount = 0;
+  const judgeDirectives: string[] = [];
+  const judge: JevJudge = {
+    async judge(input): Promise<JevDecision> {
+      judgeCallCount += 1;
+      judgeDirectives.push(input.context.directive);
+      if (judgeCallCount === 1) {
+        return { action: 'ask_user', question: persistQuestion };
+      }
+      // Calls 2 and 3 (answer_received rejudgment and first retry) simulate judge unavailability
+      if (judgeCallCount <= 3) {
+        throw new Error('judge_unavailable_simulated');
+      }
+      // Call 4 (second retry): proceed
+      if (input.context.trigger === 'final_acceptance_review') {
+        return { action: 'approve_completion', summary: 'All good.' };
+      }
+      return { action: 'pause_blocked', reason: 'stop-after-answer' };
+    },
+  };
+
+  const runner = new LoopRunner({
+    store: env.store,
+    adapter,
+    jevJudge: judge,
+    factCollector: new ShellFactCollector(),
+  });
+
+  // 1. Run → Jev asks question → paused_clarification
+  const paused = await runner.startRun({
+    runId: 'rc-persist',
+    repoRoot: env.repo,
+    contract: mutatingContract('resume-persist'),
+    worktreesRoot: env.worktreesRoot,
+  });
+  assert.equal(paused.status, 'paused_clarification');
+  const questionId = paused.snapshot.run.pendingQuestionId;
+  assert.ok(questionId, 'pending_question_id must be set after ask_user');
+
+  const questionRecord = env.store.getClarificationQuestion(questionId!);
+  assert.ok(questionRecord, 'question record must exist');
+  assert.equal(questionRecord!.questionText, persistQuestion);
+  assert.equal(questionRecord!.answerText, null, 'no answer yet');
+  const sourceAttemptId = questionRecord!.sourceAttemptId;
+
+  // 2. Resume with answer → Jev throws → paused_judge_unavailable (halt 1)
+  const halt1 = await runner.resumeRun({
+    runId: 'rc-persist',
+    clarificationAnswer: persistAnswer,
+  });
+  assert.equal(halt1.status, 'paused_judge_unavailable');
+
+  const afterHalt1 = env.store.getClarificationQuestion(questionId!);
+  assert.ok(afterHalt1, 'question record must survive first halt');
+  assert.equal(afterHalt1!.questionText, persistQuestion, 'question text preserved after halt 1');
+  assert.equal(afterHalt1!.answerText, persistAnswer, 'answer text preserved after halt 1');
+  assert.equal(afterHalt1!.sourceAttemptId, sourceAttemptId, 'sourceAttemptId preserved after halt 1');
+
+  // 3. Resume → Jev throws again → paused_judge_unavailable (halt 2)
+  const halt2 = await runner.resumeRun({ runId: 'rc-persist' });
+  assert.equal(halt2.status, 'paused_judge_unavailable');
+
+  const afterHalt2 = env.store.getClarificationQuestion(questionId!);
+  assert.ok(afterHalt2, 'question record must survive second halt');
+  assert.equal(afterHalt2!.questionText, persistQuestion, 'question text preserved after halt 2');
+  assert.equal(afterHalt2!.answerText, persistAnswer, 'answer text preserved after halt 2');
+  assert.equal(afterHalt2!.sourceAttemptId, sourceAttemptId, 'sourceAttemptId preserved after halt 2');
+
+  // 4. Resume → Jev succeeds → worker completes
+  const done = await runner.resumeRun({ runId: 'rc-persist' });
+  assert.ok(
+    done.status === 'paused_blocked' || done.status === 'completed',
+    `expected paused_blocked or completed, got ${done.status}`,
+  );
+  assert.equal(judgeCallCount, 4, '1 ask_user + 1 answer_received + 2 retries');
+
+  const afterDone = env.store.getClarificationQuestion(questionId!);
+  assert.equal(afterDone!.questionText, persistQuestion, 'question text preserved at end');
+  assert.equal(afterDone!.answerText, persistAnswer, 'answer text preserved at end');
+  assert.equal(afterDone!.sourceAttemptId, sourceAttemptId, 'sourceAttemptId preserved at end');
+
+  // Surviving in storage is not enough: every Jev call after the answer must actually receive
+  // the exchange. Calls 3 and 4 resume from paused_judge_unavailable, a different path than the
+  // one that delivered the answer, and previously rebuilt the directive without it.
+  assert.ok(
+    judgeDirectives[1]?.includes(persistQuestion) && judgeDirectives[1]?.includes(persistAnswer),
+    'answer_received judgment input must carry the question and answer',
+  );
+  for (const callIndex of [2, 3]) {
+    const directive = judgeDirectives[callIndex];
+    assert.ok(directive, `judge call ${callIndex + 1} must have run`);
+    assert.ok(
+      directive!.includes(persistQuestion),
+      `judge call ${callIndex + 1} input must still carry the question after a halt`,
+    );
+    assert.ok(
+      directive!.includes(persistAnswer),
+      `judge call ${callIndex + 1} input must still carry the answer after a halt`,
     );
   }
 });

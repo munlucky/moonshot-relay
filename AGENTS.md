@@ -8,6 +8,7 @@ Moonshot Relay v2 is a standalone, minimal-scaffolding autonomous execution harn
 
 - [docs/SOT.md](./docs/SOT.md) — 최상위 헌법, 책임 분리, 최소 코드 경계, 경량 데이터 계약, Anti-Bloat Gate.
 - [docs/STRATEGY.md](./docs/STRATEGY.md) — 전환 전략, 실행 루프, 모듈 구조 및 마일스톤.
+- [docs/solutions/](./docs/solutions/README.md) — 반복 함정·설계 결정의 온디맨드 해결 지식 (상시 로드 금지; 계획·리뷰 시 `rg`로 태그 검색).
 
 ## Canonical Source Layout
 

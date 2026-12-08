@@ -11,7 +11,7 @@ import {
 } from '../contracts/policy.js';
 import type { SliceDefinition, TaskContract } from '../contracts/task-contract.js';
 import type { WorkerAdapter, WorkerExecutionError, WorkerSignal } from '../contracts/worker-contract.js';
-import type { AgentKind, RunSnapshot, RunStatus, RunStore } from '../storage/run-store.js';
+import { requireContract, type AgentKind, type RunSnapshot, type RunStatus, type RunStore } from '../storage/run-store.js';
 import {
   createRunWorktree,
   landCommitToTargetBranch,
@@ -134,6 +134,21 @@ const toCheckSummaries = (
   stdoutExcerpt: c.stdoutExcerpt,
   stderrExcerpt: c.stderrExcerpt,
 }));
+
+/**
+ * The one rendering of an answered question for Jev input, used by every resume path so the
+ * exchange reads the same whether the answer just arrived or a later halt intervened.
+ */
+const clarificationFactFrom = (
+  record: { questionText: string; answerText: string | null } | null,
+): string[] | null => {
+  if (!record || record.answerText === null) return null;
+  return [
+    'Clarification resolved:',
+    `Question asked to user: ${record.questionText}`,
+    `User answer: ${record.answerText}`,
+  ];
+};
 
 const MAX_REPORTED_DIRTY_PATHS = 10;
 
@@ -288,15 +303,15 @@ export class LoopRunner {
     // Unified settlement rule across live execution and resume (no OS process tracking):
     const isUnsettled = run.inFlightAttemptId !== null || run.status === 'halted_unsettled';
     const dirtyPaths = worktree.getStatusChangedPaths();
-    const activeSlice = findSlice(run.contract, run.activeSliceId)
-      ?? run.contract.slices[run.contract.slices.length - 1]
+    const activeSlice = findSlice(requireContract(run), run.activeSliceId)
+      ?? requireContract(run).slices[requireContract(run).slices.length - 1]
       ?? null;
 
     if (isUnsettled && input.confirmSettled !== true) {
       // Unconfirmed settlement: block ALL writes/commits/resets and run read-only Jev inspection first.
       const inspectionContext: RunContext = {
         target: 'jev',
-        contract: run.contract,
+        contract: requireContract(run),
         activeSlice,
         completedSliceIds: completedSliceIdsOf(initialSnapshot),
         startBaselineSha: run.startBaselineSha,
@@ -319,6 +334,9 @@ export class LoopRunner {
         context: inspectionContext,
         model: effectiveModel ?? null,
         effort: effectiveEffort ?? null,
+        sourceAttemptId: null,
+        parentCallId: null,
+        trigger: 'unsettled_resume_inspection',
         ...(input.signal ? { signal: input.signal } : {}),
       });
 
@@ -326,6 +344,17 @@ export class LoopRunner {
       const lastJevReport = judgeOutcome.kind === 'decision'
         ? { mode: 'read_only_unsettled_inspection', decision: judgeOutcome.decision }
         : { mode: 'read_only_unsettled_inspection', status: judgeOutcome.kind, detail: judgeOutcome.reason };
+      if (judgeOutcome.kind === 'decision') {
+        this.store.recordJevDecision({
+          callId: judgeOutcome.callId,
+          runId: run.runId,
+          sourceAttemptId: null,
+          decision: judgeOutcome.decision as unknown as Record<string, unknown>,
+          lastJevReport,
+          restoreAction: 'none',
+          restoredToSha: null,
+        });
+      }
       this.store.updateRunState({
         runId: run.runId,
         status: 'halted_unsettled',
@@ -360,7 +389,7 @@ export class LoopRunner {
     if (dirtyPaths.length > 0) {
       const attemptNumber = initialSnapshot.attempts.length + 1;
       const attemptId = `${run.runId}-attempt-${attemptNumber}`;
-      const recoverySlice = activeSlice ?? run.contract.slices[0]!;
+      const recoverySlice = activeSlice ?? requireContract(run).slices[0]!;
       const committed = worktree.commitSettledAttempt({
         settled: true,
         sliceId: recoverySlice.sliceId,
@@ -406,9 +435,12 @@ export class LoopRunner {
     // pause points at that attempt; otherwise the newest recorded attempt is the pause
     // point (a recovery commit made in THIS resume is not in `initialSnapshot`).
     const pausedByJevDecision = run.status === 'paused_clarification' || run.status === 'paused_blocked';
-    const judgedAttempt = pausedByJevDecision
-      ? ([...initialSnapshot.attempts].reverse().find(
-        (attempt) => attempt.signals.jevDecision !== null,
+    const lastDecisionSourceAttemptId = pausedByJevDecision
+      ? this.store.getLastJevDecisionSourceAttemptId(run.runId)
+      : null;
+    const judgedAttempt = lastDecisionSourceAttemptId
+      ? (initialSnapshot.attempts.find(
+        (attempt) => attempt.attemptId === lastDecisionSourceAttemptId,
       ) ?? null)
       : null;
     const pausingAttempt = judgedAttempt
@@ -433,45 +465,41 @@ export class LoopRunner {
         // Still waiting on the user: preserving changes does not consume the pending question.
         return this.buildResult(run.runId, 0, null);
       }
-      const askedQuestion = run.pendingPrompt?.trim() || null;
-      const { snapshot: postPhaseSnapshot, targetSlice } = this.ensureWorkerExecutionPhase(
-        initialSnapshot,
-        preserved?.slice ?? activeSlice,
-      );
-      const clarificationDirective = [
-        ...(askedQuestion
-          ? [
-            'Clarification resolved:',
-            `Question asked to user: ${askedQuestion}`,
-            `User answer: ${answer}`,
-          ]
-          : ['User clarification received:', answer]),
-        ...(treeBasisFact ? ['', treeBasisFact] : []),
-        '',
-        `Continue implementing slice "${targetSlice?.sliceId ?? 'current'}".`,
-      ].join('\n');
-      const nextPrompt = renderRunContext({
-        target: 'worker',
-        contract: run.contract,
-        activeSlice: targetSlice,
-        completedSliceIds: completedSliceIdsOf(postPhaseSnapshot),
-        startBaselineSha: run.startBaselineSha,
-        verifiedCheckpointSha: run.verifiedCheckpointSha,
-        lastAttemptCommitSha: currentTreeCommitSha,
-        contextTokens: pausingAttempt?.facts.usage?.contextTokens ?? null,
-        executionError: pausingAttempt?.facts.executionError ?? null,
+      if (run.pendingQuestionId) {
+        this.store.recordClarificationAnswer({
+          runId: run.runId, questionId: run.pendingQuestionId, answerText: answer,
+        });
+      } else {
+        this.store.updateRunState({ runId: run.runId, status: 'running', haltReason: null });
+      }
+      // Read the exchange back from the ledger, the same source later resumes use, so the
+      // answer reaching Jev never depends on which resume path delivered it. Runs stored
+      // before the question ledger existed keep the answer passed on this invocation.
+      const clarificationFact = clarificationFactFrom(
+        this.store.getLatestAnsweredClarification(run.runId),
+      ) ?? ['User clarification received:', answer];
+      const isFinalGateAnswer = run.executionPhase === 'final_gate';
+      pendingJev = {
+        trigger: isFinalGateAnswer ? 'final_acceptance_review' : 'answer_received',
+        slice: isFinalGateAnswer ? null : (preserved?.slice ?? activeSlice),
+        attemptId: pausingAttempt?.attemptId ?? preserved?.attemptId ?? null,
+        attemptCommitSha: currentTreeCommitSha,
         changedPaths: currentChangedPaths,
         mutatedPaths: pausingAttempt?.facts.mutatedPaths ?? [],
         verificationChecks: toCheckSummaries(pausingVerifications),
-        conditionalNotes: run.conditionalNotes,
-        directive: clarificationDirective,
-      });
-      this.store.updateRunState({
-        runId: run.runId,
-        status: 'running',
-        haltReason: null,
-        pendingPrompt: nextPrompt,
-      });
+        executionError: pausingAttempt?.facts.executionError ?? null,
+        workerSignal: pausingAttempt?.signals.workerSignal ?? null,
+        rawWorkerMessage: pausingAttempt?.signals.rawMessage ?? null,
+        contextTokens: pausingAttempt?.facts.usage?.contextTokens ?? null,
+        directive: [
+          ...clarificationFact,
+          ...(treeBasisFact ? ['', treeBasisFact] : []),
+          '',
+          isFinalGateAnswer
+            ? 'Clarification received during final acceptance review. Re-inspect the worktree against the Task SOT. Return approve_completion if satisfied, or continue_session / new_session / ask_user / pause_blocked if gaps remain.'
+            : 'Choose how to proceed (continue_session / new_session / ask_user / pause_blocked).',
+        ].join('\n'),
+      };
     } else if (
       run.status === 'paused_blocked'
       || run.status === 'paused_judge_unavailable'
@@ -485,9 +513,13 @@ export class LoopRunner {
         runId: run.runId,
         status: 'running',
         haltReason: null,
-        needsJevOnResume: false,
       });
       const isFinalAcceptanceResume = run.executionPhase === 'final_gate';
+      // A halt after the answer arrived (judge unavailable, budget) must not drop the
+      // exchange: it stays the latest fact Jev judged on, so read it from the ledger here too.
+      const answeredClarification = clarificationFactFrom(
+        this.store.getLatestAnsweredClarification(run.runId),
+      );
       pendingJev = {
         trigger: isFinalAcceptanceResume
           ? 'final_acceptance_review'
@@ -507,6 +539,9 @@ export class LoopRunner {
         rawWorkerMessage: pausingAttempt?.signals.rawMessage ?? null,
         contextTokens: pausingAttempt?.facts.usage?.contextTokens ?? null,
         directive: [
+          // This branch joins with spaces; keep the exchange on its own lines so the
+          // answer's end stays unambiguous next to the following facts.
+          ...(answeredClarification ? [`${answeredClarification.join('\n')}\n`] : []),
           ...(treeBasisFact ? [treeBasisFact] : []),
           ...(isFinalAcceptanceResume
             ? [
@@ -517,7 +552,7 @@ export class LoopRunner {
               ? [`Run was previously paused with block reason: "${previousBlockReason}". Operator requested resume. Inspect the preserved worktree and current state, and choose the next action.`]
               : isBudgetJevResume
                 ? ['Run previously halted on continuous-loop budget before Jev judgment. Operator requested resume. Inspect the preserved state and choose the next action.']
-                : ['Jev judgment previously failed. Operator requested resume. Inspect the preserved state and choose the next action.']),
+                : ['A Jev judgment was pending when execution stopped, or a previous judgment failed. Operator requested resume. Inspect the preserved state and choose the next action.']),
         ].join(' '),
       };
     } else if (preserved) {
@@ -618,12 +653,12 @@ export class LoopRunner {
 
       if (run.executionPhase === 'final_gate') {
         const lastAttempt = snapshot.attempts[snapshot.attempts.length - 1];
-        const finalSlice = run.contract.slices[run.contract.slices.length - 1]!;
+        const finalSlice = requireContract(run).slices[requireContract(run).slices.length - 1]!;
         const fgOutcome = await this.runFinalGate({
           runId: input.runId,
           snapshot,
           worktree: input.worktree,
-          contract: run.contract,
+          contract: requireContract(run),
           lastAttemptId: lastAttempt?.attemptId ?? `${input.runId}-final-gate`,
           lastAttemptCommitSha: lastAttempt?.facts.attemptCommitSha ?? input.worktree.getHeadSha(),
           finalSlice,
@@ -642,7 +677,7 @@ export class LoopRunner {
         return this.buildResult(input.runId, workerTurnsExecuted, lastJevDecision);
       }
 
-      const activeSlice = findSlice(run.contract, run.activeSliceId);
+      const activeSlice = findSlice(requireContract(run), run.activeSliceId);
       if (!activeSlice) {
         this.store.updateRunState({ runId: input.runId, executionPhase: 'final_gate' });
         continue;
@@ -652,7 +687,7 @@ export class LoopRunner {
       const attemptId = `${input.runId}-attempt-${attemptNumber}`;
       const prompt = run.pendingPrompt ?? renderRunContext({
         target: 'worker',
-        contract: run.contract,
+        contract: requireContract(run),
         activeSlice,
         completedSliceIds: completedSliceIdsOf(snapshot),
         startBaselineSha: run.startBaselineSha,
@@ -775,7 +810,7 @@ export class LoopRunner {
       if (cleanSignal.status === 'continue') {
         const nextPrompt = renderRunContext({
           target: 'worker',
-          contract: run.contract,
+          contract: requireContract(run),
           activeSlice,
           completedSliceIds: completedSliceIdsOf(snapshot),
           startBaselineSha: run.startBaselineSha,
@@ -865,7 +900,7 @@ export class LoopRunner {
 
       // Slice verification passed cleanly with zero worktree mutations!
       input.worktree.markVerifiedCheckpoint(committed.attemptCommitSha);
-      const nextSlice = nextSliceAfter(run.contract, activeSlice.sliceId);
+      const nextSlice = nextSliceAfter(requireContract(run), activeSlice.sliceId);
       this.store.markSliceCompleted({
         runId: input.runId,
         sliceId: activeSlice.sliceId,
@@ -904,7 +939,7 @@ export class LoopRunner {
         const updatedSnapshot = this.store.getRunSnapshot(input.runId)!;
         const nextPrompt = renderRunContext({
           target: 'worker',
-          contract: run.contract,
+          contract: requireContract(run),
           activeSlice: nextSlice,
           completedSliceIds: completedSliceIdsOf(updatedSnapshot),
           startBaselineSha: run.startBaselineSha,
@@ -1105,9 +1140,12 @@ export class LoopRunner {
     context: RunContext;
     model: string | null;
     effort: string | null;
+    sourceAttemptId: string | null;
+    parentCallId: string | null;
+    trigger: string;
     signal?: AbortSignal;
   }): Promise<
-    | { kind: 'decision'; decision: JevDecision }
+    | { kind: 'decision'; decision: JevDecision; callId: string }
     | { kind: 'budget_exceeded'; reason: string }
     | { kind: 'unavailable'; reason: string }
   > {
@@ -1118,6 +1156,16 @@ export class LoopRunner {
       const gatewayRes = await this.gateway.invoke(
         { runId: input.runId, sliceId: input.sliceId },
         async () => {
+          const callId = `call-${crypto.randomUUID().slice(0, 8)}`;
+          this.store.prepareJevCall({
+            callId,
+            runId: input.runId,
+            sourceAttemptId: input.sourceAttemptId,
+            parentCallId: input.parentCallId,
+            trigger: input.trigger,
+            model: input.model,
+            effort: input.effort,
+          });
           try {
             const decision = await this.jevJudge.judge({
               runId: input.runId,
@@ -1127,12 +1175,11 @@ export class LoopRunner {
               effort: input.effort,
               ...(input.signal ? { signal: input.signal } : {}),
             });
-            return { ok: true as const, decision };
+            return { ok: true as const, decision, callId };
           } catch (error) {
-            return {
-              ok: false as const,
-              errorMessage: error instanceof Error ? error.message : String(error),
-            };
+            const errorMessage = error instanceof Error ? error.message : String(error);
+            this.store.finishJevCallError(callId, errorMessage);
+            return { ok: false as const, errorMessage };
           }
         },
       );
@@ -1142,7 +1189,7 @@ export class LoopRunner {
       }
 
       if (gatewayRes.value.ok) {
-        return { kind: 'decision', decision: gatewayRes.value.decision };
+        return { kind: 'decision', decision: gatewayRes.value.decision, callId: gatewayRes.value.callId };
       }
 
       failedAttempts += 1;
@@ -1168,7 +1215,7 @@ export class LoopRunner {
 
     const jevContext: RunContext = {
       target: 'jev',
-      contract: run.contract,
+      contract: requireContract(run),
       activeSlice: input.request.slice,
       completedSliceIds: completedSliceIdsOf(snapshot),
       startBaselineSha: run.startBaselineSha,
@@ -1196,6 +1243,9 @@ export class LoopRunner {
       context: jevContext,
       model: input.model,
       effort: input.effort,
+      sourceAttemptId: input.request.attemptId,
+      parentCallId: null,
+      trigger: input.request.trigger,
       ...(input.signal ? { signal: input.signal } : {}),
     });
 
@@ -1225,21 +1275,17 @@ export class LoopRunner {
       throw new Error('jev_decision_approve_completion_not_allowed');
     }
 
-    this.store.updateRunState({
+    const lastJevReport = { trigger: input.request.trigger, decision };
+    const baseCall = {
+      callId: outcome.callId,
       runId: input.runId,
-      lastJevReport: { trigger: input.request.trigger, decision },
-      needsJevOnResume: false,
-    });
+      sourceAttemptId: input.request.attemptId,
+      decision: decision as unknown as Record<string, unknown>,
+      lastJevReport,
+    };
 
     if (decision.action === 'approve_completion') {
-      if (input.request.attemptId) {
-        this.store.updateAttemptJevDecision({
-          attemptId: input.request.attemptId,
-          jevDecision: decision as unknown as Record<string, unknown>,
-          restoreAction: 'none',
-          restoredToSha: null,
-        });
-      }
+      this.store.recordJevDecision({ ...baseCall, restoreAction: 'none', restoredToSha: null });
 
       const landingBlocker = observeLandingPrecondition(
         input.worktree,
@@ -1255,7 +1301,7 @@ export class LoopRunner {
       }
 
       const squash = input.worktree.squashCommitsForLanding({
-        commitMessage: `feat(${run.contract.taskId}): ${run.contract.objective}`,
+        commitMessage: `feat(${requireContract(run).taskId}): ${requireContract(run).objective}`,
         landToTargetBranch: input.landToTargetBranch,
         targetBranch: run.targetBranch,
       });
@@ -1278,32 +1324,18 @@ export class LoopRunner {
     }
 
     if (decision.action === 'ask_user') {
-      if (input.request.attemptId) {
-        this.store.updateAttemptJevDecision({
-          attemptId: input.request.attemptId,
-          jevDecision: decision as unknown as Record<string, unknown>,
-          restoreAction: 'none',
-          restoredToSha: null,
-        });
-      }
-      this.store.updateRunState({
-        runId: input.runId,
-        status: 'paused_clarification',
-        haltReason: 'clarification_requested',
-        pendingPrompt: decision.question,
+      this.store.recordAskUserDecision({
+        ...baseCall,
+        restoreAction: 'none',
+        restoredToSha: null,
+        questionId: `${input.runId}-q-${crypto.randomUUID().slice(0, 8)}`,
+        questionText: decision.question,
       });
       return { continueLoop: false, decision };
     }
 
     if (decision.action === 'pause_blocked') {
-      if (input.request.attemptId) {
-        this.store.updateAttemptJevDecision({
-          attemptId: input.request.attemptId,
-          jevDecision: decision as unknown as Record<string, unknown>,
-          restoreAction: 'none',
-          restoredToSha: null,
-        });
-      }
+      this.store.recordJevDecision({ ...baseCall, restoreAction: 'none', restoredToSha: null });
       this.store.updateRunState({
         runId: input.runId,
         status: 'paused_blocked',
@@ -1322,17 +1354,10 @@ export class LoopRunner {
     );
 
     if (decision.action === 'continue_session') {
-      if (input.request.attemptId) {
-        this.store.updateAttemptJevDecision({
-          attemptId: input.request.attemptId,
-          jevDecision: decision as unknown as Record<string, unknown>,
-          restoreAction: 'keep',
-          restoredToSha: null,
-        });
-      }
+      this.store.recordJevDecision({ ...baseCall, restoreAction: 'keep', restoredToSha: null });
       const nextPrompt = renderRunContext({
         target: 'worker',
-        contract: run.contract,
+        contract: requireContract(run),
         activeSlice: targetSlice,
         completedSliceIds: completedSliceIdsOf(postPhaseSnapshot),
         startBaselineSha: run.startBaselineSha,
@@ -1365,18 +1390,11 @@ export class LoopRunner {
       restoredToSha = restored.restoredToSha;
     }
 
-    if (input.request.attemptId) {
-      this.store.updateAttemptJevDecision({
-        attemptId: input.request.attemptId,
-        jevDecision: decision as unknown as Record<string, unknown>,
-        restoreAction: decision.workspace,
-        restoredToSha,
-      });
-    }
+    this.store.recordJevDecision({ ...baseCall, restoreAction: decision.workspace, restoredToSha });
 
     const nextPrompt = renderRunContext({
       target: 'worker',
-      contract: run.contract,
+      contract: requireContract(run),
       activeSlice: targetSlice,
       completedSliceIds: completedSliceIdsOf(postPhaseSnapshot),
       startBaselineSha: run.startBaselineSha,
@@ -1421,7 +1439,7 @@ export class LoopRunner {
     preferredSlice: SliceDefinition | null,
   ): { snapshot: RunSnapshot; targetSlice: SliceDefinition | null } {
     const run = snapshot.run;
-    const targetSlice = preferredSlice ?? run.contract.slices[run.contract.slices.length - 1] ?? null;
+    const targetSlice = preferredSlice ?? requireContract(run).slices[requireContract(run).slices.length - 1] ?? null;
     if ((run.executionPhase === 'final_gate' || run.activeSliceId === null) && targetSlice) {
       this.store.reactivateSliceForFinalGateRecovery(run.runId, targetSlice.sliceId);
       return {

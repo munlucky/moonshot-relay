@@ -409,7 +409,118 @@ test('FinalGate unsettled resume (--confirm-settled): Jev continue_session and n
   }
 });
 
-test('FinalGate unsettled resume (--confirm-settled) -> Jev ask_user -> resume --answer executes worker with question/answer and active slice before re-verifying', async (t) => {
+test('Slice clarification answer survives storage interruption and failed judgment before worker resumes', async (t) => {
+  const repo = await createRepo('relay-slice-answer-repo-');
+  const stateDir = await mkdtemp(path.join(os.tmpdir(), 'relay-slice-answer-state-'));
+  const store = new RunStore(path.join(stateDir, 'relay.sqlite'));
+  t.after(async () => {
+    store.close();
+    await safeRm(stateDir);
+    await safeRm(repo);
+  });
+
+  const question = 'Which value should be written?';
+  const answer = 'approved';
+  const events: string[] = [];
+  const judgeInputs: Array<{ trigger: string | null | undefined; directive: string }> = [];
+  let workerCalls = 0;
+  let judgeCalls = 0;
+  const runner = new LoopRunner({
+    store,
+    adapter: {
+      async runTurn(req) {
+        workerCalls += 1;
+        events.push(`worker:${workerCalls}`);
+        if (workerCalls === 1) {
+          return {
+            ...readyOutcome(req, workerCalls),
+            signal: { status: 'question', summary: question },
+            rawMessage: JSON.stringify({ status: 'question', summary: question }),
+          };
+        }
+        assert.ok(req.prompt.includes(question));
+        assert.ok(req.prompt.includes(answer));
+        await writeFile(path.join(req.cwd, 'value.txt'), answer);
+        return readyOutcome(req, workerCalls);
+      },
+    },
+    jevJudge: {
+      async judge(input) {
+        judgeCalls += 1;
+        events.push(`jev:${judgeCalls}`);
+        judgeInputs.push({ trigger: input.context.trigger, directive: input.context.directive });
+        if (judgeCalls === 1) return { action: 'ask_user', question };
+        if (judgeCalls === 2) {
+          throw new Error('temporary_judge_failure');
+        }
+        if (judgeCalls === 3) {
+          return { action: 'continue_session', directive: `${question}\n${answer}` };
+        }
+        return { action: 'approve_completion', summary: 'Approved value verified.' };
+      },
+    },
+  });
+
+  const paused = await runner.startRun({
+    runId: 'run-slice-answer',
+    repoRoot: repo,
+    contract: normalizeTaskContract({
+      taskId: 'slice-answer',
+      objective: 'Write the approved value',
+      slices: [{ sliceId: 's1', objective: 'Update value.txt', verificationCommands: [PASS_CMD] }],
+    }),
+    worktreesRoot: path.join(stateDir, 'wt'),
+  });
+  assert.equal(paused.status, 'paused_clarification');
+  assert.equal(paused.snapshot.run.executionPhase, 'slice_execution');
+  assert.ok(paused.snapshot.run.pendingQuestionId);
+  assert.deepEqual(events, ['worker:1', 'jev:1']);
+
+  // Store the answer, then simulate process exit before resumeRun can call Jev.
+  store.recordClarificationAnswer({
+    runId: 'run-slice-answer',
+    questionId: paused.snapshot.run.pendingQuestionId,
+    answerText: answer,
+  });
+  const stored = store.getRunSnapshot('run-slice-answer');
+  assert.equal(stored?.run.status, 'running');
+  assert.equal(stored?.run.needsJevOnResume, true);
+  assert.deepEqual(events, ['worker:1', 'jev:1']);
+  assert.deepEqual(git(paused.snapshot.run.worktreePath, ['status', '--porcelain']), '');
+
+  const budgetRunner = new LoopRunner({
+    store,
+    budget: { maxTotalModelCalls: 0 },
+    adapter: { async runTurn() { throw new Error('worker must wait for Jev'); } },
+    jevJudge: { async judge() { throw new Error('budget must stop before Jev'); } },
+  });
+  const budgetHalt = await budgetRunner.resumeRun({ runId: 'run-slice-answer' });
+  assert.equal(budgetHalt.status, 'halted_budget');
+  assert.equal(budgetHalt.workerTurnsExecuted, 0);
+  assert.equal(budgetHalt.snapshot.run.needsJevOnResume, true);
+  assert.deepEqual(events, ['worker:1', 'jev:1']);
+
+  const unavailable = await runner.resumeRun({ runId: 'run-slice-answer' });
+  assert.equal(unavailable.status, 'paused_judge_unavailable');
+  assert.equal(unavailable.haltReason, 'temporary_judge_failure');
+  assert.equal(unavailable.workerTurnsExecuted, 0);
+  assert.equal(unavailable.snapshot.run.needsJevOnResume, true);
+  assert.deepEqual(events, ['worker:1', 'jev:1', 'jev:2']);
+  assert.equal(judgeInputs[1]?.trigger, 'resumed_after_budget_halt');
+  assert.ok(judgeInputs[1]?.directive.includes(question));
+  assert.ok(judgeInputs[1]?.directive.includes(answer));
+
+  const completed = await runner.resumeRun({ runId: 'run-slice-answer' });
+  assert.equal(completed.status, 'completed');
+  assert.equal(completed.snapshot.run.needsJevOnResume, false);
+  assert.deepEqual(events, ['worker:1', 'jev:1', 'jev:2', 'jev:3', 'worker:2', 'jev:4']);
+  assert.equal(judgeInputs[2]?.trigger, 'resumed_judge_retry');
+  assert.ok(judgeInputs[2]?.directive.includes(question));
+  assert.ok(judgeInputs[2]?.directive.includes(answer));
+  assert.equal(await readFile(path.join(paused.snapshot.run.worktreePath, 'value.txt'), 'utf8'), answer);
+});
+
+test('FinalGate clarification answer survives pre-Jev interruption and failed judgment, then resumes Jev before worker', async (t) => {
   const repo = await createRepo('relay-fg-ask-repo-');
   const stateDir = await mkdtemp(path.join(os.tmpdir(), 'relay-fg-ask-state-'));
   const store = new RunStore(path.join(stateDir, 'relay.sqlite'));
@@ -430,6 +541,7 @@ test('FinalGate unsettled resume (--confirm-settled) -> Jev ask_user -> resume -
   const workerRequests: WorkerTurnRequest[] = [];
   let finalGateAttempts = 0;
   let jevCalls = 0;
+  let failAnsweredJudgment = true;
 
   const jevQuestion = 'Should final_gate recovery append the audit trailer line to value.txt?';
   const userAnswer = '네, 요청한 내용을 추가하세요';
@@ -480,6 +592,26 @@ test('FinalGate unsettled resume (--confirm-settled) -> Jev ask_user -> resume -
       async judge(input) {
         jevCalls += 1;
         if (input.context.trigger === 'final_acceptance_review') {
+          // Q&A context: directive includes the clarification before re-inspect
+          if (input.context.directive?.includes('Clarification resolved:')) {
+            assert.ok(input.context.directive.includes(jevQuestion));
+            assert.ok(input.context.directive.includes(userAnswer));
+            if (failAnsweredJudgment) {
+              failAnsweredJudgment = false;
+              events.push('jev:answer:unavailable');
+              throw new Error('temporary_judge_failure');
+            }
+            events.push('jev:final_acceptance_review:qa');
+            return {
+              action: 'continue_session',
+              directive: [
+                'Clarification resolved.',
+                `Question asked to user: ${jevQuestion}`,
+                `User answer: ${userAnswer}`,
+                'Append the audit trailer line to value.txt as requested.',
+              ].join('\n'),
+            };
+          }
           events.push('jev:approve_completion');
           return { action: 'approve_completion', summary: 'Audit trailer verified.' };
         }
@@ -522,23 +654,37 @@ test('FinalGate unsettled resume (--confirm-settled) -> Jev ask_user -> resume -
   assert.equal(workerRequests.length, 1);
   assert.equal(jevCalls, 1);
 
-  // 4. Resume with short user answer -> must execute worker with question+answer and reactivated slice, then slice verify -> final_gate -> completed
+  // 4. Persist the answer, then simulate interruption before the Jev call.
   events.push('user:answer');
+  const questionId = stillPaused.snapshot.run.pendingQuestionId;
+  assert.ok(questionId);
+  store.recordClarificationAnswer({ runId: 'run-fg-ask', questionId, answerText: userAnswer });
+  assert.equal(store.getRunSnapshot('run-fg-ask')?.run.needsJevOnResume, true);
+
+  // A later resume without --answer must rejudge the stored exchange before any worker turn.
+  const unavailable = await runner.resumeRun({ runId: 'run-fg-ask' });
+  assert.equal(unavailable.status, 'paused_judge_unavailable');
+  assert.equal(unavailable.workerTurnsExecuted, 0);
+  assert.equal(unavailable.snapshot.run.needsJevOnResume, true);
+  assert.equal(workerRequests.length, 1);
+
   const completed = await runner.resumeRun({
     runId: 'run-fg-ask',
-    clarificationAnswer: userAnswer,
     landToTargetBranch: true,
   });
   assert.equal(completed.status, 'completed');
   assert.equal(completed.landed, true);
   assert.equal(completed.workerTurnsExecuted, 1, 'Worker must execute after clarification answer during final_gate');
-  assert.equal(jevCalls, 2, '1 ask_user + 1 final_acceptance_review (no extra Jev call to forward user answer)');
+  assert.equal(completed.snapshot.run.needsJevOnResume, false);
+  assert.equal(jevCalls, 4, 'ask_user + failed answer judgment + retried answer judgment + final acceptance');
   assert.deepEqual(events, [
     'worker:1',
     'verify:slice',
     'verify:final_gate',
     'jev:ask_user:1',
     'user:answer',
+    'jev:answer:unavailable',
+    'jev:final_acceptance_review:qa',
     'worker:2',
     'verify:slice',
     'verify:final_gate',
@@ -546,8 +692,8 @@ test('FinalGate unsettled resume (--confirm-settled) -> Jev ask_user -> resume -
   ]);
 
   const worker2Prompt = workerRequests[1]?.prompt ?? '';
-  assert.ok(worker2Prompt.includes(jevQuestion), 'Worker prompt must include Jev question');
-  assert.ok(worker2Prompt.includes(userAnswer), 'Worker prompt must include user answer');
+  assert.ok(worker2Prompt.includes(jevQuestion), 'Worker prompt must include Jev question via Jev directive');
+  assert.ok(worker2Prompt.includes(userAnswer), 'Worker prompt must include user answer via Jev directive');
   assert.ok(worker2Prompt.includes('- Slice: s1'), 'Worker prompt must show reactivated slice s1 as active target');
   assert.ok(worker2Prompt.includes('- Completed Slices: (none)'), 'Reactivated slice s1 must not be listed as completed');
   assert.equal(
