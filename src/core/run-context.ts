@@ -194,6 +194,29 @@ export function renderRunContext(ctx: RunContext): string {
 
     if (ctx.draftContract) {
       lines.push(...renderContractBody(ctx.draftContract, '## Draft Contract (For Review — Not Yet Active)'));
+      lines.push('### Draft Slices & Verification');
+      for (const slice of ctx.draftContract.slices) {
+        const label = slice.title && slice.title !== slice.sliceId
+          ? `${slice.sliceId} — ${slice.title}`
+          : slice.sliceId;
+        lines.push(`- Slice \`${label}\` (seq=${slice.sequence}, independentBoundary=${slice.independentBoundary}): ${slice.objective}`);
+        if (slice.targetPaths.length > 0) {
+          lines.push(`  - Target Paths: ${slice.targetPaths.join(', ')}`);
+        }
+        if (slice.skipVerification) {
+          lines.push('  - Verification: skipVerification=true');
+        } else {
+          lines.push(`  - Verification Commands: ${slice.verificationCommands.map((c) => `\`${c.command}\` (timeoutMs=${c.timeoutMs})`).join('; ')}`);
+        }
+      }
+      lines.push('### Draft Final Gate');
+      if (ctx.draftContract.finalGateSkipVerification) {
+        lines.push('- finalGateSkipVerification=true');
+      } else if (ctx.draftContract.finalGateCommands.length > 0) {
+        lines.push(`- Final Gate Commands: ${ctx.draftContract.finalGateCommands.map((c) => `\`${c.command}\` (timeoutMs=${c.timeoutMs})`).join('; ')}`);
+      } else {
+        lines.push('- (none)');
+      }
       lines.push('');
     }
   } else {

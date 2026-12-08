@@ -1649,17 +1649,21 @@ export class LoopRunner {
               : (invOutcome.errorMessage ?? (!invOutcome.turnSettled ? 'investigation_turn_unsettled' : 'investigation_failed'));
             this.store.finishInvestigationCall({
               callId: invCallId,
+              runId: input.runId,
               reportText,
               errorMessage,
               usage: invOutcome.usage ?? null,
+              clearInFlight: invOutcome.turnSettled,
             });
             return { invCallId, invOutcome };
           } catch (error) {
             const errorMessage = error instanceof Error ? error.message : String(error);
             this.store.finishInvestigationCall({
               callId: invCallId,
+              runId: input.runId,
               reportText: null,
               errorMessage,
+              clearInFlight: true,
             });
             return {
               invCallId,

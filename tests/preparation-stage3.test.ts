@@ -678,3 +678,171 @@ test('Pass 2 P1 regression: mid-final_gate crash (:final_gate:verify) + --confir
     store.close();
   }
 });
+
+test('PR #41 Codex review regressions: draftContract renders slices/verification and mid-investigation crash blocks worker until --confirm-settled', async () => {
+  // 1. Draft contract rendering includes slices, targetPaths, verificationCommands, skipVerification, and finalGateCommands
+  const draft = normalizeTaskContract({
+    taskId: 'draft-check',
+    objective: 'Verify draft structured fields',
+    slices: [
+      {
+        sliceId: 's1-core',
+        title: 'Core Change',
+        objective: 'Implement core logic',
+        targetPaths: ['src/core/x.ts'],
+        verificationCommands: [{ command: 'npm run verify-s1', timeoutMs: 12_000 }],
+      },
+      {
+        sliceId: 's2-docs',
+        objective: 'Update docs',
+        skipVerification: true,
+      },
+    ],
+    finalGateCommands: ['npm run verify-final-all'],
+  });
+  const draftPrompt = renderRunContext({
+    executionPhase: 'preparation',
+    target: 'jev',
+    runId: 'run-draft-render',
+    requestText: 'Review this draft',
+    requestSource: 'inline',
+    draftContract: draft,
+    startBaselineSha: 'abc123',
+    verifiedCheckpointSha: null,
+    conditionalNotes: [],
+    directive: 'Review draft',
+  });
+  assert.match(draftPrompt, /s1-core — Core Change/);
+  assert.match(draftPrompt, /Implement core logic/);
+  assert.match(draftPrompt, /src\/core\/x\.ts/);
+  assert.match(draftPrompt, /npm run verify-s1/);
+  assert.match(draftPrompt, /timeoutMs=12000/);
+  assert.match(draftPrompt, /s2-docs/);
+  assert.match(draftPrompt, /skipVerification=true/);
+  assert.match(draftPrompt, /npm run verify-final-all/);
+
+  // 2. Mid-investigation interruption during slice_execution persists in-flight guard & needsJevOnResume
+  const repo = await createRepo('relay-inv-crash-');
+  const stateDir = await mkdtemp(path.join(os.tmpdir(), 'relay-inv-crash-state-'));
+  const store = new RunStore(path.join(stateDir, 'relay.sqlite'));
+
+  let workerCalls = 0;
+  let jevTriggers: string[] = [];
+
+  const contract = normalizeTaskContract({
+    taskId: 'inv-crash',
+    objective: 'Guard mid-investigation crash',
+    slices: [{ sliceId: 's1', objective: 'Update app.txt', skipVerification: true }],
+  });
+
+  const adapter: WorkerAdapter = {
+    async runTurn(input) {
+      workerCalls += 1;
+      if (workerCalls === 1) {
+        return {
+          runId: input.runId,
+          threadId: 'thr-inv-crash',
+          turnId: 'turn-1',
+          status: 'completed',
+          turnSettled: true,
+          rawMessage: JSON.stringify({ status: 'question', summary: 'Need repo check' }),
+          signalStatus: 'valid',
+          signal: { status: 'question', summary: 'Need repo check' },
+          usage: null,
+          executionError: null,
+        };
+      }
+      await writeFile(path.join(input.cwd, 'app.txt'), 'done-after-inv\n', 'utf8');
+      return {
+        runId: input.runId,
+        threadId: 'thr-inv-crash',
+        turnId: 'turn-2',
+        status: 'completed',
+        turnSettled: true,
+        rawMessage: JSON.stringify({ status: 'ready', summary: 'Done' }),
+        signalStatus: 'valid',
+        signal: { status: 'ready', summary: 'Done' },
+        usage: null,
+        executionError: null,
+      };
+    },
+  };
+
+  try {
+    // Simulate a hard crash inside investigationRunner (before finishInvestigationCall runs)
+    // by inspecting DB state while investigate() is in-flight, then aborting without settling.
+    let inFlightObserved: string | null = null;
+    let needsJevObserved = false;
+
+    const runner1 = new LoopRunner({
+      store,
+      adapter,
+      jevJudge: {
+        async judge(input): Promise<JevDecision> {
+          jevTriggers.push(input.context.trigger ?? '');
+          return { action: 'investigate', directive: 'Inspect existing config' };
+        },
+      },
+      investigationRunner: {
+        async investigate(input) {
+          const midRun = store.getRun(input.runId);
+          inFlightObserved = midRun?.inFlightAttemptId ?? null;
+          needsJevObserved = midRun?.needsJevOnResume ?? false;
+          // Return unsettled to simulate abrupt interruption where settlement was not confirmed
+          return { ok: false, report: null, rawText: null, errorMessage: 'sigkill_mid_investigation', turnSettled: false };
+        },
+      },
+    });
+
+    const halted = await runner1.startRun({
+      runId: 'run-inv-crash',
+      repoRoot: repo,
+      contract,
+      worktreesRoot: path.join(stateDir, 'worktrees'),
+    });
+    assert.match(inFlightObserved ?? '', /:investigation$/);
+    assert.equal(needsJevObserved, true);
+    assert.equal(halted.status, 'halted_unsettled');
+    assert.match(halted.snapshot.run.inFlightAttemptId ?? '', /:investigation$/);
+    assert.equal(halted.snapshot.run.needsJevOnResume, true);
+    assert.equal(workerCalls, 1);
+
+    // Also simulate raw SIGKILL state (status still 'running', in_flight_attempt_id still set)
+    store.updateRunState({ runId: 'run-inv-crash', status: 'running', haltReason: null });
+
+    // Resume WITHOUT --confirm-settled: MUST NOT run worker; must inspect read-only & halt unsettled!
+    const runner2 = new LoopRunner({
+      store,
+      adapter,
+      jevJudge: {
+        async judge(input): Promise<JevDecision> {
+          jevTriggers.push(input.context.trigger ?? '');
+          if (input.context.trigger === 'unsettled_resume_inspection') {
+            return { action: 'pause_blocked', reason: 'Waiting for settlement confirmation' };
+          }
+          if (input.context.trigger === 'final_acceptance_review') {
+            return { action: 'approve_completion', summary: 'Completed cleanly.' };
+          }
+          return { action: 'continue_session', directive: 'Proceed to update app.txt.' };
+        },
+      },
+    });
+
+    const inspected = await runner2.resumeRun({ runId: 'run-inv-crash' });
+    assert.equal(inspected.status, 'halted_unsettled');
+    assert.equal(workerCalls, 1, 'Worker must NOT execute before --confirm-settled');
+
+    // Resume WITH --confirm-settled: routes to Jev FIRST, then worker, then completes!
+    const completed = await runner2.resumeRun({ runId: 'run-inv-crash', confirmSettled: true });
+    assert.equal(completed.status, 'completed');
+    assert.equal(workerCalls, 2);
+    assert.deepEqual(jevTriggers, [
+      'worker_question',
+      'unsettled_resume_inspection',
+      'resumed_after_confirmed_settlement',
+      'final_acceptance_review',
+    ]);
+  } finally {
+    store.close();
+  }
+});

@@ -718,22 +718,37 @@ export class RunStore {
 
   prepareInvestigationCall(input: PrepareJevCallInput): void {
     const ts = nowIso();
-    this.db.prepare(
-      'INSERT INTO decision_calls (call_id,run_id,kind,role,source_attempt_id,parent_call_id,' +
-      'trigger,model,effort,created_at) VALUES (?,?,\'investigation\',\'investigation\',?,?,?,?,?,?)'
-    ).run(input.callId, input.runId, input.sourceAttemptId, input.parentCallId,
-      input.trigger, input.model, input.effort, ts);
+    this.runTransaction(() => {
+      this.db.prepare(
+        'INSERT INTO decision_calls (call_id,run_id,kind,role,source_attempt_id,parent_call_id,' +
+        'trigger,model,effort,created_at) VALUES (?,?,\'investigation\',\'investigation\',?,?,?,?,?,?)'
+      ).run(input.callId, input.runId, input.sourceAttemptId, input.parentCallId,
+        input.trigger, input.model, input.effort, ts);
+      this.db.prepare(
+        'UPDATE runs SET in_flight_attempt_id = ?, needs_jev_on_resume = 1, updated_at = ? WHERE run_id = ?'
+      ).run(`${input.callId}:investigation`, ts, input.runId);
+    });
   }
 
   finishInvestigationCall(input: {
     callId: string;
+    runId?: string;
     reportText: string | null;
     errorMessage?: string | null;
     usage?: WorkerUsage | null;
+    clearInFlight?: boolean;
   }): void {
-    this.db.prepare(
-      'UPDATE decision_calls SET report_text = ?, error_message = ?, usage_json = ? WHERE call_id = ?'
-    ).run(input.reportText, input.errorMessage ?? null, input.usage ? JSON.stringify(input.usage) : null, input.callId);
+    const ts = nowIso();
+    this.runTransaction(() => {
+      this.db.prepare(
+        'UPDATE decision_calls SET report_text = ?, error_message = ?, usage_json = ? WHERE call_id = ?'
+      ).run(input.reportText, input.errorMessage ?? null, input.usage ? JSON.stringify(input.usage) : null, input.callId);
+      if (input.clearInFlight === true && input.runId) {
+        this.db.prepare(
+          'UPDATE runs SET in_flight_attempt_id = NULL, updated_at = ? WHERE run_id = ?'
+        ).run(ts, input.runId);
+      }
+    });
   }
 
   private mapDecisionCallRow(row: SqlRow): DecisionCallRecord {
