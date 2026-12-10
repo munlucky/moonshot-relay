@@ -20,6 +20,7 @@ import {
 } from '../src/core/jev-judge.js';
 import { LoopRunner } from '../src/core/loop-runner.js';
 import { renderRunContext } from '../src/core/run-context.js';
+import { summarizeRunUsageByRole } from '../src/storage/run-observability.js';
 import { RunStore } from '../src/storage/run-store.js';
 
 const git = (cwd: string, args: string[]): string => execFileSync('git', args, {
@@ -546,6 +547,30 @@ test('Adversarial regressions: final_gate investigate preserves approve_completi
     assert.equal(completed.landed, true);
     assert.match(fgConfirmedPrompt, /"action": "approve_completion"/);
     assert.match(fgConfirmedPrompt, /Verification Results/);
+
+    // Preparation-to-execution observability invariants:
+    // 1. Preserved preparation changes attempt is tagged preserved_changes & linked to its invocation.
+    const invocations = store.listInvocations('run-adv-reg');
+    const decisionCalls = store.listDecisionCalls('run-adv-reg');
+    const preservedAttempts = completed.snapshot.attempts.filter((a) => a.attemptKind === 'preserved_changes');
+    assert.equal(preservedAttempts.length, 1);
+    assert.ok(preservedAttempts[0]!.invocationId, 'preserved preparation attempt must link to invocationId');
+    assert.equal(
+      invocations.some((inv) => inv.invocationId === preservedAttempts[0]!.invocationId),
+      true,
+    );
+    // 2. Preserved attempt does not inflate worker.calls or worker.usageMissingCalls.
+    const usageSummary = summarizeRunUsageByRole(completed.snapshot, decisionCalls);
+    assert.equal(usageSummary.preservedChangesAttempts, 1);
+    assert.equal(usageSummary.worker.calls, 1);
+    assert.equal(usageSummary.worker.usageMissingCalls, 1);
+    // 3. begin_execution Jev decision persists durationMs.
+    const beginExecCall = decisionCalls.find(
+      (c) => (c.decisionJson as { action?: string } | null)?.action === 'begin_execution',
+    );
+    assert.ok(beginExecCall, 'begin_execution decision call must exist');
+    assert.equal(typeof beginExecCall.durationMs, 'number');
+    assert.ok(beginExecCall.durationMs! >= 0);
   } finally {
     store.close();
   }

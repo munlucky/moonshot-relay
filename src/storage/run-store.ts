@@ -1191,6 +1191,7 @@ export class RunStore {
     lastJevReport: Record<string, unknown>;
     initialPrompt: string;
     usage?: WorkerUsage | null;
+    durationMs?: number | null;
     clearPendingAdvisor?: boolean;
   }): void {
     const ts = nowIso();
@@ -1208,6 +1209,7 @@ export class RunStore {
         restoreAction: 'none',
         restoredToSha: null,
         usage: input.usage ?? null,
+        durationMs: input.durationMs ?? null,
         clearPendingAdvisor: input.clearPendingAdvisor === true,
       }, ts);
 

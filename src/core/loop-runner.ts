@@ -1954,6 +1954,7 @@ export class LoopRunner {
         lastJevReport,
         initialPrompt,
         usage: outcome.usage,
+        durationMs: outcome.durationMs,
         clearPendingAdvisor: callRole === 'advisor',
       });
 
@@ -1975,6 +1976,8 @@ export class LoopRunner {
           runId: input.runId,
           sliceId: firstSlice.sliceId,
           attemptNumber,
+          attemptKind: 'preserved_changes',
+          invocationId: this.currentInvocationId,
           threadId: null,
           turnId: null,
           parentCommitSha: committed.parentCommitSha,
