@@ -14,7 +14,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export type InstallScope = 'harness' | 'all';
-export type InstallRuntime = 'agy' | 'codex' | 'claude';
+export type InstallRuntime = 'agy' | 'codex' | 'claude' | 'qwen';
 export type RulesMode = 'merge' | 'overwrite';
 export type FileSyncAction = 'created' | 'updated' | 'merged' | 'overwritten' | 'unchanged' | 'skipped';
 
@@ -61,7 +61,7 @@ export interface InstallResult {
 export const ACCOUNT_ROOT_MARKER_START = '<!-- moonshot-relay:account-root:start -->';
 export const ACCOUNT_ROOT_MARKER_END = '<!-- moonshot-relay:account-root:end -->';
 
-const ALL_RUNTIMES: readonly InstallRuntime[] = ['agy', 'codex', 'claude'];
+const ALL_RUNTIMES: readonly InstallRuntime[] = ['agy', 'codex', 'claude', 'qwen'];
 const HARNESS_DIRS = ['dist', 'docs', 'skills', 'profiles'] as const;
 const HARNESS_FILES = ['package.json', 'package-lock.json', 'README.md', 'AGENTS.md'] as const;
 
@@ -113,6 +113,8 @@ export const parseInstallRuntimes = (raw: string | null): InstallRuntime[] | nul
       seen.add('codex');
     } else if (token === 'claude') {
       seen.add('claude');
+    } else if (token === 'qwen' || token === 'qwen-code') {
+      seen.add('qwen');
     } else {
       return null;
     }
@@ -179,6 +181,22 @@ export const renderClaudeMd = (commitPolicyMd: string): string => {
     '- Unified work, execution, and safety guardrails: `~/.claude/rules/work-execution-guardrails.md` (auto-loaded)',
     '',
     '## Default Git Commit Message Policy (All Commits)',
+    commitBody,
+    '',
+  ].join('\n');
+};
+
+export const renderQwenMd = (guardrailsMd: string, commitPolicyMd: string): string => {
+  const guardrailsBody = stripFirstHeading(guardrailsMd);
+  const commitBody = stripFirstHeading(commitPolicyMd);
+  return [
+    '# Qwen Code Global Profile (Unified Guardrails + Commit Policy)',
+    '',
+    '`.qwen/` is an installed runtime profile; project-local `QWEN.md` / `AGENTS.md` owns project-specific behavior. Resolve shared runtime assets through `MOONSHOT_RELAY_HOME` (default `~/.moonshot-relay`).',
+    '',
+    guardrailsBody,
+    '',
+    '## 5. Default Git Commit Message Policy (All Commits)',
     commitBody,
     '',
   ].join('\n');
@@ -450,18 +468,27 @@ export async function runAccountRootInstall(options: InstallOptions): Promise<In
     entries.push({ kind: 'harness', targetPath: stateDir, action: 'unchanged' });
   }
 
-  // 2. Sync skills/moonshot-relay to each selected runtime
-  const srcSkillDir = path.join(sourceRoot, 'skills', 'moonshot-relay');
-  if (await pathExists(srcSkillDir)) {
-    const skillTargets: Record<InstallRuntime, string> = {
-      agy: path.join(homeDir, '.gemini', 'config', 'skills', 'moonshot-relay'),
-      codex: path.join(homeDir, '.codex', 'skills', 'moonshot-relay'),
-      claude: path.join(homeDir, '.claude', 'skills', 'moonshot-relay'),
+  // 2. Sync all skill directories under skills/ to each selected runtime
+  const skillsRoot = path.join(sourceRoot, 'skills');
+  if (await pathExists(skillsRoot)) {
+    const skillDirs = (await readdir(skillsRoot, { withFileTypes: true }))
+      .filter((entry) => entry.isDirectory())
+      .map((entry) => entry.name)
+      .sort((a, b) => a.localeCompare(b));
+
+    const skillRoots: Record<InstallRuntime, string> = {
+      agy: path.join(homeDir, '.gemini', 'config', 'skills'),
+      codex: path.join(homeDir, '.codex', 'skills'),
+      claude: path.join(homeDir, '.claude', 'skills'),
+      qwen: path.join(homeDir, '.qwen', 'skills'),
     };
-    for (const runtime of options.runtimes) {
-      const destSkillDir = skillTargets[runtime];
-      const action = await syncSkillDirectory(srcSkillDir, destSkillDir, options.dryRun);
-      entries.push({ kind: 'skill', runtime, targetPath: destSkillDir, action });
+    for (const skillName of skillDirs) {
+      const srcSkillDir = path.join(skillsRoot, skillName);
+      for (const runtime of options.runtimes) {
+        const destSkillDir = path.join(skillRoots[runtime], skillName);
+        const action = await syncSkillDirectory(srcSkillDir, destSkillDir, options.dryRun);
+        entries.push({ kind: 'skill', runtime, targetPath: destSkillDir, action });
+      }
     }
   }
 
@@ -517,6 +544,13 @@ export async function runAccountRootInstall(options: InstallOptions): Promise<In
           canonical: guardrailsMd,
         },
       );
+    }
+    if (options.runtimes.includes('qwen')) {
+      rulePlans.push({
+        runtime: 'qwen',
+        targetPath: path.join(homeDir, '.qwen', 'QWEN.md'),
+        canonical: renderQwenMd(guardrailsMd, commitPolicyMd),
+      });
     }
 
     for (const plan of rulePlans) {

@@ -8,6 +8,7 @@ import {
   ACCOUNT_ROOT_MARKER_END,
   ACCOUNT_ROOT_MARKER_START,
   computeRuleFileContent,
+  parseInstallRuntimes,
   runAccountRootInstall,
 } from '../src/install/account-root-sync.js';
 
@@ -24,6 +25,8 @@ const createFakeSourceRepo = async (root: string): Promise<void> => {
   await mkdir(path.join(root, 'dist', 'src', 'cli'), { recursive: true });
   await mkdir(path.join(root, 'docs'), { recursive: true });
   await mkdir(path.join(root, 'skills', 'moonshot-relay'), { recursive: true });
+  await mkdir(path.join(root, 'skills', 'adversarial-review'), { recursive: true });
+  await mkdir(path.join(root, 'skills', 'compound-learn'), { recursive: true });
   await mkdir(path.join(root, 'profiles', 'account-root'), { recursive: true });
 
   await writeFile(
@@ -39,6 +42,16 @@ const createFakeSourceRepo = async (root: string): Promise<void> => {
   await writeFile(
     path.join(root, 'skills', 'moonshot-relay', 'SKILL.md'),
     '---\nname: moonshot-relay\ndescription: Relay skill\n---\n# Relay\n',
+    'utf8',
+  );
+  await writeFile(
+    path.join(root, 'skills', 'adversarial-review', 'SKILL.md'),
+    '---\nname: adversarial-review\ndescription: Review skill\n---\n# Review\n',
+    'utf8',
+  );
+  await writeFile(
+    path.join(root, 'skills', 'compound-learn', 'SKILL.md'),
+    '---\nname: compound-learn\ndescription: Learn skill\n---\n# Learn\n',
     'utf8',
   );
   await writeFile(
@@ -68,7 +81,7 @@ test('install --scope harness syncs runtime and skill while preserving runtime d
 
     const res = await runAccountRootInstall({
       scope: 'harness',
-      runtimes: ['agy', 'codex', 'claude'],
+      runtimes: ['agy', 'codex', 'claude', 'qwen'],
       rulesMode: 'merge',
       dryRun: false,
       linkBin: false,
@@ -85,24 +98,31 @@ test('install --scope harness syncs runtime and skill while preserving runtime d
     );
     assert.equal(await exists(path.join(stateDir, '.moonshot-relay-v2-install.json')), true);
 
-    // Skills synced to all 3 runtimes
-    assert.equal(
-      await exists(path.join(homeDir, '.gemini', 'config', 'skills', 'moonshot-relay', 'SKILL.md')),
-      true,
-    );
-    assert.equal(
-      await exists(path.join(homeDir, '.codex', 'skills', 'moonshot-relay', 'SKILL.md')),
-      true,
-    );
-    assert.equal(
-      await exists(path.join(homeDir, '.claude', 'skills', 'moonshot-relay', 'SKILL.md')),
-      true,
-    );
+    // All bundled skills synced to all 4 runtimes
+    for (const skillName of ['moonshot-relay', 'adversarial-review', 'compound-learn']) {
+      assert.equal(
+        await exists(path.join(homeDir, '.gemini', 'config', 'skills', skillName, 'SKILL.md')),
+        true,
+      );
+      assert.equal(
+        await exists(path.join(homeDir, '.codex', 'skills', skillName, 'SKILL.md')),
+        true,
+      );
+      assert.equal(
+        await exists(path.join(homeDir, '.claude', 'skills', skillName, 'SKILL.md')),
+        true,
+      );
+      assert.equal(
+        await exists(path.join(homeDir, '.qwen', 'skills', skillName, 'SKILL.md')),
+        true,
+      );
+    }
 
     // Global rules must NOT be touched in harness-only mode
     assert.equal(await exists(path.join(homeDir, '.gemini', 'GEMINI.md')), false);
     assert.equal(await exists(path.join(homeDir, '.codex', 'AGENTS.md')), false);
     assert.equal(await exists(path.join(homeDir, '.claude', 'CLAUDE.md')), false);
+    assert.equal(await exists(path.join(homeDir, '.qwen', 'QWEN.md')), false);
   } finally {
     await rm(tmp, { recursive: true, force: true });
   }
@@ -116,15 +136,19 @@ test('install --scope all supports merge (idempotent, preserves user text, no ba
     const homeDir = path.join(tmp, 'home');
     await createFakeSourceRepo(sourceRoot);
 
-    // Pre-existing custom Codex AGENTS.md
+    // Pre-existing custom Codex AGENTS.md and Qwen QWEN.md
     const codexAgentsPath = path.join(homeDir, '.codex', 'AGENTS.md');
     await mkdir(path.dirname(codexAgentsPath), { recursive: true });
     await writeFile(codexAgentsPath, '# My Custom PC Rules\n- Keep this line.\n', 'utf8');
 
+    const qwenMdPath = path.join(homeDir, '.qwen', 'QWEN.md');
+    await mkdir(path.dirname(qwenMdPath), { recursive: true });
+    await writeFile(qwenMdPath, '# My Custom Qwen Rules\n- Keep Qwen line.\n', 'utf8');
+
     // 1) Merge mode preserves custom text and appends marker block without creating backups
     const firstMerge = await runAccountRootInstall({
       scope: 'all',
-      runtimes: ['agy', 'codex', 'claude'],
+      runtimes: ['agy', 'codex', 'claude', 'qwen'],
       rulesMode: 'merge',
       dryRun: false,
       linkBin: false,
@@ -135,6 +159,8 @@ test('install --scope all supports merge (idempotent, preserves user text, no ba
 
     const codexEntry = firstMerge.entries.find((e) => e.targetPath === codexAgentsPath);
     assert.equal(codexEntry?.action, 'merged');
+    const qwenEntry = firstMerge.entries.find((e) => e.targetPath === qwenMdPath);
+    assert.equal(qwenEntry?.action, 'merged');
     assert.equal(await exists(path.join(stateDir, 'backups')), false);
 
     const mergedText = await readFile(codexAgentsPath, 'utf8');
@@ -145,10 +171,19 @@ test('install --scope all supports merge (idempotent, preserves user text, no ba
     assert.match(mergedText, /Keep things safe\./);
     assert.match(mergedText, /Always write detailed commits\./);
 
+    const mergedQwenText = await readFile(qwenMdPath, 'utf8');
+    assert.match(mergedQwenText, /# My Custom Qwen Rules/);
+    assert.match(mergedQwenText, /- Keep Qwen line\./);
+    assert.ok(mergedQwenText.includes(ACCOUNT_ROOT_MARKER_START));
+    assert.ok(mergedQwenText.includes(ACCOUNT_ROOT_MARKER_END));
+    assert.match(mergedQwenText, /Qwen Code Global Profile/);
+    assert.match(mergedQwenText, /Keep things safe\./);
+    assert.match(mergedQwenText, /Always write detailed commits\./);
+
     // 2) Re-running merge is idempotent (unchanged, no duplicate markers)
     const secondMerge = await runAccountRootInstall({
       scope: 'all',
-      runtimes: ['agy', 'codex', 'claude'],
+      runtimes: ['agy', 'codex', 'claude', 'qwen'],
       rulesMode: 'merge',
       dryRun: false,
       linkBin: false,
@@ -158,11 +193,13 @@ test('install --scope all supports merge (idempotent, preserves user text, no ba
     });
     const codexEntry2 = secondMerge.entries.find((e) => e.targetPath === codexAgentsPath);
     assert.equal(codexEntry2?.action, 'unchanged');
+    const qwenEntry2 = secondMerge.entries.find((e) => e.targetPath === qwenMdPath);
+    assert.equal(qwenEntry2?.action, 'unchanged');
 
     // 3) Overwrite mode replaces with canonical SSOT cleanly
     const overwriteRes = await runAccountRootInstall({
       scope: 'all',
-      runtimes: ['codex'],
+      runtimes: ['codex', 'qwen'],
       rulesMode: 'overwrite',
       dryRun: false,
       linkBin: false,
@@ -176,6 +213,13 @@ test('install --scope all supports merge (idempotent, preserves user text, no ba
     assert.equal(overwrittenText.includes('# My Custom PC Rules'), false);
     assert.equal(overwrittenText.includes(ACCOUNT_ROOT_MARKER_START), false);
     assert.match(overwrittenText, /Codex Global Profile/);
+
+    const qwenEntry3 = overwriteRes.entries.find((e) => e.targetPath === qwenMdPath);
+    assert.equal(qwenEntry3?.action, 'overwritten');
+    const overwrittenQwenText = await readFile(qwenMdPath, 'utf8');
+    assert.equal(overwrittenQwenText.includes('# My Custom Qwen Rules'), false);
+    assert.equal(overwrittenQwenText.includes(ACCOUNT_ROOT_MARKER_START), false);
+    assert.match(overwrittenQwenText, /Qwen Code Global Profile/);
   } finally {
     await rm(tmp, { recursive: true, force: true });
   }
@@ -204,9 +248,12 @@ test('install --dry-run and --runtime filter make no unintended writes', async (
     assert.equal(await exists(stateDir), false);
     assert.equal(await exists(path.join(homeDir, '.codex', 'AGENTS.md')), false);
     assert.equal(
-      dry.entries.some((e) => e.runtime === 'agy' || e.runtime === 'claude'),
+      dry.entries.some((e) => e.runtime === 'agy' || e.runtime === 'claude' || e.runtime === 'qwen'),
       false,
     );
+    assert.deepEqual(parseInstallRuntimes('all'), ['agy', 'codex', 'claude', 'qwen']);
+    assert.deepEqual(parseInstallRuntimes('qwen'), ['qwen']);
+    assert.deepEqual(parseInstallRuntimes('qwen-code'), ['qwen']);
   } finally {
     await rm(tmp, { recursive: true, force: true });
   }

@@ -17,9 +17,9 @@ Moonshot Relay v2 is a standalone, minimal-scaffolding autonomous execution harn
 - `src/adapters/` — Codex App-Server 어댑터 및 읽기 전용 구조화 턴 실행기(`codex-adapter.ts`).
 - `src/core/` — Host 검증 팩트 수집(`fact-collector.ts`), 단일 공통 문맥(`run-context.ts`), 워커·Jev·재시도 공유 예산 경계(`model-gateway.ts`), 태그드 유니온 Jev 판단 모듈(`jev-judge.ts`), 얇은 오케스트레이터(`loop-runner.ts`).
 - `src/storage/` — `node:sqlite` WAL 실행 원장(`run-store.ts`).
-- `src/install/` — 하네스 런타임 및 3개 에이전트 계정루트 동기화(`account-root-sync.ts`).
+- `src/install/` — 하네스 런타임 및 4개 에이전트 계정루트 동기화(`account-root-sync.ts`).
 - `src/cli/` — `relay` CLI 진입점(`relay.ts`).
-- `profiles/account-root/` — Antigravity·Codex·Claude 공용 전역 가드레일·커밋 정책 SSOT.
+- `profiles/account-root/` — Antigravity·Codex·Claude·Qwen 공용 전역 가드레일·커밋 정책 SSOT.
 - `tests/` — 표준 `node --test` 기반 단위·통합·E2E 검증 스위트.
 
 ## Runtime & Build Commands

@@ -1,6 +1,6 @@
 # Default Git Commit Message Policy (All Commits)
 
-Apply this format to all Git commits—even without invoking a commit skill (`commit-moonshot`, `kernel-commit`)—unless the user explicitly requests another language or format.
+Apply this format to all Git commits—even without invoking a commit skill—unless the user explicitly requests another language or format.
 
 - **No single-line commits**: Always include a subject and a body. Pass multiline bodies via a UTF-8 file (`git commit -F <file>`), never shell string interpolation.
 - **Atomic per-task commits**: Split unrelated changes (e.g., docs/plans, core features, refactors, data/tests) into separate logical commits instead of lumping them together.

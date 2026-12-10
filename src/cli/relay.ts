@@ -129,7 +129,7 @@ const usageText = (): string => [
   '  resume  --run-id <id> [--state-dir <dir>] [--answer <text>] [--confirm-settled] [--model <id>] [--effort <level>] [--worker-model <id>] [--worker-effort <level>] [--jev-model <id>] [--jev-effort <level>] [--advisor-model <id>] [--advisor-effort <level>] [--land] [--json]',
   '  status  [--run-id <id>] [--state-dir <dir>] [--timeline] [--json]',
   '  clean   --run-id <id> [--state-dir <dir>] [--json]',
-  '  install [--scope <harness|all>] [--runtime <all|agy|codex|claude>] [--rules-mode <merge|overwrite>] [--dry-run] [--link-bin] [--state-dir <dir>] [--home-dir <dir>] [--json]',
+  '  install [--scope <harness|all>] [--runtime <all|agy|codex|claude|qwen>] [--rules-mode <merge|overwrite>] [--dry-run] [--link-bin] [--state-dir <dir>] [--home-dir <dir>] [--json]',
 ].join('\n');
 
 export async function runRelayCli(
@@ -161,7 +161,7 @@ export async function runRelayCli(
     const rawRuntime = getArgValue(argv, '--runtime');
     const runtimes = parseInstallRuntimes(rawRuntime);
     if (!runtimes) {
-      emitError(`Invalid --runtime value "${rawRuntime}". Expected one of: all, agy, codex, claude`);
+      emitError(`Invalid --runtime value "${rawRuntime}". Expected one of: all, agy, codex, claude, qwen`);
       return { exitCode: 1 };
     }
 
