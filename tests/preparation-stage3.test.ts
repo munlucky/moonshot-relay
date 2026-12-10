@@ -871,3 +871,111 @@ test('PR #41 Codex review regressions: draftContract renders slices/verification
     store.close();
   }
 });
+
+test('Core P1 regression: thrown error from investigate() preserves in-flight marker, halts unsettled, and blocks worker until --confirm-settled', async () => {
+  const repo = await createRepo('relay-inv-throw-');
+  const stateDir = await mkdtemp(path.join(os.tmpdir(), 'relay-inv-throw-state-'));
+  const store = new RunStore(path.join(stateDir, 'relay.sqlite'));
+
+  const contract = normalizeTaskContract({
+    taskId: 'inv-throw-unsettled',
+    objective: 'Ensure thrown investigation error does not fabricate turnSettled=true',
+    slices: [{ sliceId: 's1', objective: 'Update app.txt', verificationCommands: ['node -e "process.exit(0)"'] }],
+    finalGateSkipVerification: true,
+  });
+
+  let workerCalls = 0;
+  const adapter: WorkerAdapter = {
+    async runTurn(input) {
+      workerCalls += 1;
+      if (workerCalls === 1) {
+        return {
+          runId: input.runId,
+          threadId: 'thr-inv-throw',
+          turnId: 'turn-1',
+          status: 'completed',
+          turnSettled: true,
+          rawMessage: JSON.stringify({ status: 'question', summary: 'Need investigation', question: 'Need investigation before editing' }),
+          signalStatus: 'valid',
+          signal: { status: 'question', summary: 'Need investigation', question: 'Need investigation before editing' },
+          usage: null,
+          executionError: null,
+        };
+      }
+      await writeFile(path.join(input.cwd, 'app.txt'), 'updated-after-confirm\n', 'utf8');
+      return {
+        runId: input.runId,
+        threadId: 'thr-inv-throw',
+        turnId: `turn-${workerCalls}`,
+        status: 'completed',
+        turnSettled: true,
+        rawMessage: JSON.stringify({ status: 'ready', summary: 'Updated app.txt' }),
+        signalStatus: 'valid',
+        signal: { status: 'ready', summary: 'Updated app.txt' },
+        usage: null,
+        executionError: null,
+      };
+    },
+  };
+
+  try {
+    const runner1 = new LoopRunner({
+      store,
+      adapter,
+      jevJudge: {
+        async judge(): Promise<JevDecision> {
+          return { action: 'investigate', directive: 'Inspect repo state' };
+        },
+      },
+      investigationRunner: {
+        async investigate() {
+          throw new Error('investigation_runner_spawn_boom');
+        },
+      },
+    });
+
+    const halted = await runner1.startRun({
+      runId: 'run-inv-throw',
+      repoRoot: repo,
+      contract,
+      worktreesRoot: path.join(stateDir, 'worktrees'),
+    });
+
+    assert.equal(halted.status, 'halted_unsettled');
+    assert.equal(halted.snapshot.run.haltReason, 'investigation_runner_spawn_boom');
+    assert.match(halted.snapshot.run.inFlightAttemptId ?? '', /:investigation$/);
+    assert.equal(workerCalls, 1, 'Worker must NOT run again after unsettled investigation throw');
+
+    const invCalls = store.listInvestigationCalls('run-inv-throw');
+    assert.equal(invCalls.length, 1);
+    assert.equal(invCalls[0]!.errorMessage, 'investigation_runner_spawn_boom');
+
+    // Resume WITHOUT --confirm-settled must remain halted_unsettled and block worker execution
+    const runner2 = new LoopRunner({
+      store,
+      adapter,
+      jevJudge: {
+        async judge(input): Promise<JevDecision> {
+          if (input.context.trigger === 'unsettled_resume_inspection') {
+            return { action: 'pause_blocked', reason: 'Awaiting settlement confirmation' };
+          }
+          if (input.context.trigger === 'final_acceptance_review') {
+            return { action: 'approve_completion', summary: 'Completed after confirmation' };
+          }
+          return { action: 'continue_session', directive: 'Proceed to update app.txt' };
+        },
+      },
+    });
+
+    const inspected = await runner2.resumeRun({ runId: 'run-inv-throw' });
+    assert.equal(inspected.status, 'halted_unsettled');
+    assert.equal(workerCalls, 1, 'Worker must remain blocked until --confirm-settled');
+
+    // Resume WITH --confirm-settled clears unsettled gate and completes
+    const completed = await runner2.resumeRun({ runId: 'run-inv-throw', confirmSettled: true });
+    assert.equal(completed.status, 'completed');
+    assert.equal(workerCalls, 2);
+  } finally {
+    store.close();
+  }
+});

@@ -1855,13 +1855,15 @@ export class LoopRunner {
             return { invCallId, invOutcome };
           } catch (error) {
             const errorMessage = error instanceof Error ? error.message : String(error);
+            // An uncaught throw from investigationRunner provides no settlement proof that
+            // any child process actually exited; keep in_flight_attempt_id set and halt unsettled.
             this.store.finishInvestigationCall({
               callId: invCallId,
               runId: input.runId,
               reportText: null,
               errorMessage,
               durationMs: Math.max(0, Date.now() - startedAt),
-              clearInFlight: true,
+              clearInFlight: false,
             });
             return {
               invCallId,
@@ -1870,7 +1872,7 @@ export class LoopRunner {
                 report: null,
                 rawText: null,
                 errorMessage,
-                turnSettled: true,
+                turnSettled: false,
               },
             };
           }
