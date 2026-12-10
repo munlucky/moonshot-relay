@@ -152,7 +152,7 @@ npm run relay -- resume --run-id greeting-001 --state-dir C:/dev/relay-v2-state 
 
 ## 채팅 스킬로 실행 (`/moonshot-relay`, `/mr`)
 
-터미널에 명령을 직접 입력하지 않고 채팅 에이전트(Antigravity, Codex, Claude, Qwen)에서 실행하려면 `relay install`로 하네스 런타임과 `skills/` 번들(`moonshot-relay`, `adversarial-review`, `compound-learn`)을 각 에이전트 디렉터리(`~/.gemini/config/skills/`, `~/.codex/skills/`, `~/.claude/skills/`, `~/.qwen/skills/`)에 배치합니다.
+터미널에 명령을 직접 입력하지 않고 채팅 에이전트(Antigravity, Codex, Claude, Qwen)에서 실행하려면 `relay install`로 하네스 런타임과 `skills/` 번들 8개(`moonshot-relay`, `grill-me`, `adversarial-review`, `explain-diff-html`, `agent-browser`, `security-diff-review`, `compound-learn`, `skill-eval`)를 각 에이전트 디렉터리(`~/.gemini/config/skills/`, `~/.codex/skills/`, `~/.claude/skills/`, `~/.qwen/skills/`)에 배치합니다.
 
 - `/moonshot-relay <작업 지시>` 또는 `description`에 포함된 `/mr` 키워드로 호출합니다.
 - 스킬은 사용자 요청과 기존 계약을 `relay run` / `relay status` / `relay resume`으로 전달하는 얇은 진입점입니다.

@@ -27,6 +27,7 @@ const createFakeSourceRepo = async (root: string): Promise<void> => {
   await mkdir(path.join(root, 'skills', 'moonshot-relay'), { recursive: true });
   await mkdir(path.join(root, 'skills', 'adversarial-review'), { recursive: true });
   await mkdir(path.join(root, 'skills', 'compound-learn'), { recursive: true });
+  await mkdir(path.join(root, 'skills', 'explain-diff-html', 'scripts'), { recursive: true });
   await mkdir(path.join(root, 'profiles', 'account-root'), { recursive: true });
 
   await writeFile(
@@ -52,6 +53,16 @@ const createFakeSourceRepo = async (root: string): Promise<void> => {
   await writeFile(
     path.join(root, 'skills', 'compound-learn', 'SKILL.md'),
     '---\nname: compound-learn\ndescription: Learn skill\n---\n# Learn\n',
+    'utf8',
+  );
+  await writeFile(
+    path.join(root, 'skills', 'explain-diff-html', 'SKILL.md'),
+    '---\nname: explain-diff-html\ndescription: Diff HTML skill\n---\n# Diff HTML\n',
+    'utf8',
+  );
+  await writeFile(
+    path.join(root, 'skills', 'explain-diff-html', 'scripts', 'render.py'),
+    'print("ok")\n',
     'utf8',
   );
   await writeFile(
@@ -98,8 +109,8 @@ test('install --scope harness syncs runtime and skill while preserving runtime d
     );
     assert.equal(await exists(path.join(stateDir, '.moonshot-relay-v2-install.json')), true);
 
-    // All bundled skills synced to all 4 runtimes
-    for (const skillName of ['moonshot-relay', 'adversarial-review', 'compound-learn']) {
+    // All bundled skills (including nested scripts) synced to all 4 runtimes
+    for (const skillName of ['moonshot-relay', 'adversarial-review', 'compound-learn', 'explain-diff-html']) {
       assert.equal(
         await exists(path.join(homeDir, '.gemini', 'config', 'skills', skillName, 'SKILL.md')),
         true,
@@ -117,6 +128,10 @@ test('install --scope harness syncs runtime and skill while preserving runtime d
         true,
       );
     }
+    assert.equal(
+      await exists(path.join(homeDir, '.qwen', 'skills', 'explain-diff-html', 'scripts', 'render.py')),
+      true,
+    );
 
     // Global rules must NOT be touched in harness-only mode
     assert.equal(await exists(path.join(homeDir, '.gemini', 'GEMINI.md')), false);

@@ -17,6 +17,7 @@ Turn hard-won session corrections and debugging lessons into durable, low-bloat 
 
 1. **Extract Recurring Friction from the Session**
    - Identify concrete moments where the user had to correct direction, a P1/P2 bug was caught in review, or a non-obvious codebase/tool trap cost multiple turns.
+   - For Moonshot Relay runs, inspect `relay status --run-id <id> --timeline --json` first to extract objective failure loops, verification errors, or repeated Jev retries directly from the ledger.
    - Skip one-off typos or trivial fixes that have no future leverage.
 
 2. **Classify Each Item into the 3-Tier Ladder**
