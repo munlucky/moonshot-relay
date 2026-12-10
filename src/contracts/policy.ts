@@ -9,8 +9,14 @@ export interface VerificationCheckSummary {
   exitCode: number | null;
   timedOut: boolean;
   passed: boolean;
+  durationMs?: number;
   stdoutExcerpt: string;
   stderrExcerpt: string;
+  stdoutLogPath?: string | null;
+  stderrLogPath?: string | null;
+  stdoutFileTruncated?: boolean;
+  stderrFileTruncated?: boolean;
+  logPersistError?: string | null;
 }
 
 export interface BudgetPolicy {

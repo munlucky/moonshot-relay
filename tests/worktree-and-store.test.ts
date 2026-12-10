@@ -374,7 +374,7 @@ test('RunStore migration: idempotent — runs only once on restart', async (t) =
   const checkDb = new DatabaseSync(dbPath);
   const row = checkDb.prepare('PRAGMA user_version').get() as Record<string, unknown>;
   checkDb.close();
-  assert.equal(Number(row.user_version), 4, 'user_version must be 4 after first open');
+  assert.equal(Number(row.user_version), 6, 'user_version must be 6 after first open');
 });
 
 test('RunStore: mapRunRow distinguishes null contract from parse error', async (t) => {
@@ -883,6 +883,6 @@ test('RunStore migration: v2 -> v3 -> v4 preserves rows and backfills kind=inves
   const v = Number((checkDb.prepare('PRAGMA user_version').get() as Record<string, unknown>).user_version);
   const fk = checkDb.prepare('PRAGMA foreign_key_check').all();
   checkDb.close();
-  assert.equal(v, 4);
+  assert.equal(v, 6);
   assert.equal(fk.length, 0);
 });

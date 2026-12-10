@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import path from 'node:path';
 import {
   createDefaultBudgetPolicy,
   createDefaultRetryPolicy,
@@ -15,6 +16,7 @@ import {
   requireContract,
   type AgentKind,
   type DecisionCallRole,
+  type InvocationKind,
   type RoleModelConfig,
   type RunRecord,
   type RunSnapshot,
@@ -36,7 +38,7 @@ import {
   type JevJudge,
 } from './jev-judge.js';
 import { ModelGateway } from './model-gateway.js';
-import { renderRunContext, type RunContext } from './run-context.js';
+import { renderRunContext, renderRuntimeCallMetaSection, type RunContext } from './run-context.js';
 
 export interface LoopRunnerOptions {
   store: RunStore;
@@ -44,6 +46,7 @@ export interface LoopRunnerOptions {
   jevJudge: JevJudge;
   investigationRunner?: InvestigationRunner;
   factCollector?: FactCollector;
+  logsRoot?: string;
   budget?: Partial<BudgetPolicy>;
   retryPolicy?: RetryPolicy;
   sessionTransitionPolicy?: SessionTransitionPolicy;
@@ -184,22 +187,39 @@ const specsEqual = (
   && a.every((spec, idx) => spec.command === b[idx]?.command && spec.timeoutMs === b[idx]?.timeoutMs)
 );
 
+const computeContractChars = (contract: TaskContract | null | undefined): number | null => {
+  if (!contract) return null;
+  return (contract.sotMarkdown?.length ?? 0) + (contract.execPlanMarkdown?.length ?? 0);
+};
+
 const toCheckSummaries = (
   checks: readonly {
     command: string;
     exitCode: number | null;
     timedOut: boolean;
     passed: boolean;
+    durationMs?: number;
     stdoutExcerpt: string;
     stderrExcerpt: string;
+    stdoutLogPath?: string | null;
+    stderrLogPath?: string | null;
+    stdoutFileTruncated?: boolean;
+    stderrFileTruncated?: boolean;
+    logPersistError?: string | null;
   }[],
 ): VerificationCheckSummary[] => checks.map((c) => ({
   command: c.command,
   exitCode: c.exitCode,
   timedOut: c.timedOut,
   passed: c.passed,
+  ...(c.durationMs !== undefined ? { durationMs: c.durationMs } : {}),
   stdoutExcerpt: c.stdoutExcerpt,
   stderrExcerpt: c.stderrExcerpt,
+  ...(c.stdoutLogPath !== undefined ? { stdoutLogPath: c.stdoutLogPath } : {}),
+  ...(c.stderrLogPath !== undefined ? { stderrLogPath: c.stderrLogPath } : {}),
+  ...(c.stdoutFileTruncated !== undefined ? { stdoutFileTruncated: c.stdoutFileTruncated } : {}),
+  ...(c.stderrFileTruncated !== undefined ? { stderrFileTruncated: c.stderrFileTruncated } : {}),
+  ...(c.logPersistError !== undefined ? { logPersistError: c.logPersistError } : {}),
 }));
 
 /**
@@ -249,9 +269,11 @@ export class LoopRunner {
   private readonly jevJudge: JevJudge;
   private readonly investigationRunner: InvestigationRunner | null;
   private readonly factCollector: FactCollector;
+  private readonly logsRoot: string;
   private readonly gateway: ModelGateway;
   private readonly retryPolicy: RetryPolicy;
   private readonly sessionTransitionPolicy: SessionTransitionPolicy;
+  private currentInvocationId: string | null = null;
 
   constructor(options: LoopRunnerOptions) {
     this.store = options.store;
@@ -259,12 +281,76 @@ export class LoopRunner {
     this.jevJudge = options.jevJudge;
     this.investigationRunner = options.investigationRunner ?? null;
     this.factCollector = options.factCollector ?? new ShellFactCollector();
+    this.logsRoot = options.logsRoot ?? path.join(path.dirname(options.store.dbPath), 'logs');
     this.gateway = new ModelGateway({
       store: options.store,
       budget: createDefaultBudgetPolicy(options.budget),
     });
     this.retryPolicy = options.retryPolicy ?? createDefaultRetryPolicy(0);
     this.sessionTransitionPolicy = options.sessionTransitionPolicy ?? createDefaultSessionTransitionPolicy();
+  }
+
+  private async runWithInvocation<T>(
+    runId: string,
+    kind: InvocationKind,
+    fn: (invocationId: string) => Promise<T>,
+  ): Promise<T> {
+    const invocationId = `${runId}-invoc-${crypto.randomUUID().slice(0, 8)}`;
+    this.store.startInvocation({
+      invocationId,
+      runId,
+      kind,
+      windowMaxCalls: this.gateway.budget.maxTotalModelCalls,
+    });
+    const prevInvocationId = this.currentInvocationId;
+    this.currentInvocationId = invocationId;
+    let uncaughtError: string | null = null;
+    try {
+      return await fn(invocationId);
+    } catch (error) {
+      uncaughtError = error instanceof Error ? error.message : String(error);
+      throw error;
+    } finally {
+      this.currentInvocationId = prevInvocationId;
+      const latest = this.store.getRunSnapshot(runId);
+      if (latest) {
+        const latestRun = latest.run;
+        const invocationAttempts = latest.attempts.filter((a) => a.invocationId === invocationId);
+        const lastAttemptErr = [...invocationAttempts]
+          .reverse()
+          .find((a) => a.facts.executionError !== null)?.facts.executionError;
+        const invocationCalls = this.store.listDecisionCalls(runId).filter((c) => c.invocationId === invocationId);
+        const lastCallErr = [...invocationCalls]
+          .reverse()
+          .find((c) => c.errorMessage !== null)?.errorMessage ?? null;
+        const observedError = uncaughtError
+          ? `host_exception: ${uncaughtError}`
+          : lastAttemptErr
+            ? `${lastAttemptErr.code}: ${lastAttemptErr.message}`
+            : lastCallErr;
+        let modelBlockedReason: string | null = null;
+        if (latestRun.status === 'paused_blocked') {
+          const decisionObj = latestRun.lastJevReport && typeof latestRun.lastJevReport.decision === 'object'
+            ? (latestRun.lastJevReport.decision as Record<string, unknown>)
+            : null;
+          if (decisionObj && decisionObj.action === 'pause_blocked' && typeof decisionObj.reason === 'string') {
+            modelBlockedReason = decisionObj.reason;
+          }
+        }
+        const settled = !uncaughtError && latestRun.inFlightAttemptId === null && latestRun.status !== 'halted_unsettled';
+        this.store.finishInvocation({
+          invocationId,
+          windowCallsUsed: this.gateway.getWindowCallsUsed(),
+          windowMaxCalls: this.gateway.budget.maxTotalModelCalls,
+          endPhase: latestRun.executionPhase,
+          endStatus: latestRun.status,
+          haltReason: latestRun.haltReason ?? (uncaughtError ? 'host_exception' : null),
+          observedError,
+          modelBlockedReason,
+          settled,
+        });
+      }
+    }
   }
 
   async startRun(input: StartRunInput): Promise<LoopRunResult> {
@@ -324,7 +410,7 @@ export class LoopRunner {
         directive: 'Evaluate the request and any draft contract against the repository. Use `investigate` if facts are missing, `ask_user` only for outcome-changing decisions lacking repo or user authority, `pause_blocked` if externally blocked, or `begin_execution` with the finalized TaskContract when ready to implement.',
       };
 
-      return this.executeLoop({
+      return this.runWithInvocation(runId, 'run', () => this.executeLoop({
         runId,
         worktree,
         landToTargetBranch: input.landToTargetBranch === true,
@@ -335,7 +421,7 @@ export class LoopRunner {
         ...(input.stopAfterWorkerTurns !== undefined
           ? { stopAfterWorkerTurns: input.stopAfterWorkerTurns }
           : {}),
-      });
+      }));
     }
 
     const directContract = input.contract;
@@ -387,7 +473,7 @@ export class LoopRunner {
       roleModels: mergeRoleModels(null, input.roleModels),
     });
 
-    return this.executeLoop({
+    return this.runWithInvocation(runId, 'run', () => this.executeLoop({
       runId,
       worktree,
       landToTargetBranch: input.landToTargetBranch === true,
@@ -397,7 +483,7 @@ export class LoopRunner {
       ...(input.stopAfterWorkerTurns !== undefined
         ? { stopAfterWorkerTurns: input.stopAfterWorkerTurns }
         : {}),
-    });
+    }));
   }
 
   async resumeRun(input: ResumeRunInput): Promise<LoopRunResult> {
@@ -406,6 +492,14 @@ export class LoopRunner {
     if (!initialSnapshot) {
       throw new Error(`run_not_found:${input.runId}`);
     }
+
+    return this.runWithInvocation(initialSnapshot.run.runId, 'resume', () => this.resumeRunBody(input, initialSnapshot));
+  }
+
+  private async resumeRunBody(
+    input: ResumeRunInput,
+    initialSnapshot: RunSnapshot,
+  ): Promise<LoopRunResult> {
 
     const run = initialSnapshot.run;
     if (run.status === 'completed') {
@@ -511,6 +605,7 @@ export class LoopRunner {
           restoreAction: 'none',
           restoredToSha: null,
           usage: judgeOutcome.usage,
+          durationMs: judgeOutcome.durationMs,
         });
       }
       this.store.updateRunState({
@@ -559,6 +654,8 @@ export class LoopRunner {
         runId: run.runId,
         sliceId: recoverySlice.sliceId,
         attemptNumber,
+        attemptKind: 'preserved_changes',
+        invocationId: this.currentInvocationId,
         threadId: run.activeThreadId,
         turnId: null,
         parentCommitSha: committed.parentCommitSha,
@@ -899,9 +996,10 @@ export class LoopRunner {
 
       const attemptNumber = snapshot.attempts.length + 1;
       const attemptId = `${input.runId}-attempt-${attemptNumber}`;
-      const prompt = run.pendingPrompt ?? renderRunContext({
+      const contract = requireContract(run);
+      const basePrompt = run.pendingPrompt ?? renderRunContext({
         target: 'worker',
-        contract: requireContract(run),
+        contract,
         activeSlice,
         completedSliceIds: completedSliceIdsOf(snapshot),
         startBaselineSha: run.startBaselineSha,
@@ -910,21 +1008,47 @@ export class LoopRunner {
         directive: `Implement slice "${activeSlice.sliceId}": ${activeSlice.objective}`,
       });
 
-      this.store.setInFlightAttempt(input.runId, attemptId);
-
       const workerModelCfg = resolveRoleModelConfig(run, 'worker', input.model ?? null, input.effort ?? null);
+      const contractChars = computeContractChars(contract);
 
       const workerCall = await this.gateway.invoke(
         { runId: input.runId, sliceId: activeSlice.sliceId },
-        () => this.adapter.runTurn({
-          runId: input.runId,
-          cwd: input.worktree.worktreePath,
-          prompt,
-          resumeThreadId: run.activeThreadId,
-          ...(workerModelCfg.model ? { model: workerModelCfg.model } : {}),
-          ...(workerModelCfg.effort ? { effort: workerModelCfg.effort } : {}),
-          ...(input.signal !== undefined ? { signal: input.signal } : {}),
-        }),
+        async (budget) => {
+          const runtimeMeta = renderRuntimeCallMetaSection({
+            callBudget: budget,
+            activeModelMeta: {
+              role: 'worker',
+              model: workerModelCfg.model,
+              effort: workerModelCfg.effort,
+            },
+          });
+          const deliveredPrompt = runtimeMeta ? `${basePrompt}\n\n${runtimeMeta}` : basePrompt;
+          const startedAt = Date.now();
+          this.store.prepareWorkerAttempt({
+            attemptId,
+            runId: input.runId,
+            sliceId: activeSlice.sliceId,
+            attemptNumber,
+            invocationId: this.currentInvocationId,
+            threadId: run.activeThreadId,
+            promptChars: deliveredPrompt.length,
+            contractChars,
+          });
+          const outcome = await this.adapter.runTurn({
+            runId: input.runId,
+            cwd: input.worktree.worktreePath,
+            prompt: deliveredPrompt,
+            resumeThreadId: run.activeThreadId,
+            ...(workerModelCfg.model ? { model: workerModelCfg.model } : {}),
+            ...(workerModelCfg.effort ? { effort: workerModelCfg.effort } : {}),
+            ...(input.signal !== undefined ? { signal: input.signal } : {}),
+          });
+          return {
+            outcome,
+            durationMs: Math.max(0, Date.now() - startedAt),
+            promptChars: deliveredPrompt.length,
+          };
+        },
       );
 
       if (!workerCall.allowed) {
@@ -938,14 +1062,12 @@ export class LoopRunner {
       }
 
       workerTurnsExecuted += 1;
-      const outcome = workerCall.value;
+      const { outcome, durationMs, promptChars } = workerCall.value;
 
       if (!outcome.turnSettled) {
-        this.store.recordAttempt({
+        this.store.finishWorkerAttempt({
           attemptId,
           runId: input.runId,
-          sliceId: activeSlice.sliceId,
-          attemptNumber,
           threadId: outcome.threadId,
           turnId: outcome.turnId,
           parentCommitSha: input.worktree.getHeadSha(),
@@ -958,6 +1080,9 @@ export class LoopRunner {
           signalStatus: outcome.signalStatus,
           workerSignal: outcome.signal,
           rawMessage: outcome.rawMessage,
+          promptChars,
+          contractChars,
+          durationMs,
           clearInFlight: false,
         });
         this.store.updateRunState({
@@ -974,11 +1099,9 @@ export class LoopRunner {
         attemptNumber,
       });
 
-      this.store.recordAttempt({
+      this.store.finishWorkerAttempt({
         attemptId,
         runId: input.runId,
-        sliceId: activeSlice.sliceId,
-        attemptNumber,
         threadId: outcome.threadId,
         turnId: outcome.turnId,
         parentCommitSha: committed.parentCommitSha,
@@ -991,6 +1114,10 @@ export class LoopRunner {
         signalStatus: outcome.signalStatus,
         workerSignal: outcome.signal,
         rawMessage: outcome.rawMessage,
+        promptChars,
+        contractChars,
+        durationMs,
+        clearInFlight: true,
       });
 
       this.store.updateRunState({
@@ -1195,18 +1322,27 @@ export class LoopRunner {
     const guardId = `${input.attemptId}:${input.phase}:verify`;
     this.store.setInFlightAttempt(input.runId, guardId);
 
+    const plannedVerificationIds = input.specs.map(
+      (_, idx) => `${input.attemptId}-${input.phase}-${idx + 1}-${crypto.randomUUID().slice(0, 6)}`,
+    );
+    const logDir = path.join(this.logsRoot, input.runId);
+
     const collected = await this.factCollector.runChecks({
       cwd: input.worktree.worktreePath,
       phase: input.phase,
       specs: input.specs,
+      logDir,
+      verificationIds: plannedVerificationIds,
     });
 
     this.store.recordVerifications(
       collected.checks.map((check, idx) => ({
-        verificationId: `${input.attemptId}-${input.phase}-${idx + 1}-${crypto.randomUUID().slice(0, 6)}`,
+        verificationId: check.verificationId ?? plannedVerificationIds[idx] ?? `${input.attemptId}-${input.phase}-${idx + 1}-${crypto.randomUUID().slice(0, 6)}`,
         runId: input.runId,
         sliceId: input.sliceId,
         attemptId: input.attemptId,
+        invocationId: this.currentInvocationId,
+        commandIndex: check.commandIndex ?? idx,
         phase: input.phase,
         command: check.command,
         exitCode: check.exitCode,
@@ -1215,6 +1351,11 @@ export class LoopRunner {
         durationMs: check.durationMs,
         stdoutExcerpt: check.stdoutExcerpt,
         stderrExcerpt: check.stderrExcerpt,
+        stdoutLogPath: check.stdoutLogPath ?? null,
+        stderrLogPath: check.stderrLogPath ?? null,
+        stdoutFileTruncated: check.stdoutFileTruncated === true,
+        stderrFileTruncated: check.stderrFileTruncated === true,
+        logPersistError: check.logPersistError ?? null,
         passed: check.passed,
       })),
     );
@@ -1362,43 +1503,75 @@ export class LoopRunner {
     trigger: string;
     signal?: AbortSignal;
   }): Promise<
-    | { kind: 'decision'; decision: JevDecision; callId: string; usage: WorkerUsage | null }
+    | { kind: 'decision'; decision: JevDecision; callId: string; usage: WorkerUsage | null; durationMs: number }
     | { kind: 'budget_exceeded'; reason: string }
     | { kind: 'unavailable'; reason: string }
   > {
     let failedAttempts = 0;
     let lastError = 'jev_judge_unavailable';
+    const contractChars = computeContractChars(
+      input.context.executionPhase === 'preparation'
+        ? (input.context.draftContract ?? null)
+        : input.context.contract,
+    );
 
     while (true) {
       const gatewayRes = await this.gateway.invoke(
         { runId: input.runId, sliceId: input.sliceId },
-        async () => {
+        async (budget) => {
           const callId = `call-${crypto.randomUUID().slice(0, 8)}`;
           let capturedUsage: WorkerUsage | null = null;
+          const startedAt = Date.now();
+          const role = input.role ?? 'jev';
+          const contextWithBudget: RunContext = {
+            ...input.context,
+            callBudget: budget,
+            activeModelMeta: {
+              role,
+              model: input.model,
+              effort: input.effort,
+            },
+          };
           this.store.prepareJevCall({
             callId,
             runId: input.runId,
-            role: input.role ?? 'jev',
+            role,
+            invocationId: this.currentInvocationId,
             sourceAttemptId: input.sourceAttemptId,
             parentCallId: input.parentCallId,
             trigger: input.trigger,
             model: input.model,
             effort: input.effort,
+            contractChars,
           });
           try {
             const decision = await this.jevJudge.judge({
               runId: input.runId,
               worktreePath: input.worktreePath,
-              context: input.context,
+              context: contextWithBudget,
               model: input.model,
               effort: input.effort,
               onUsage: (u) => { capturedUsage = u; },
+              onPromptRendered: (renderedPrompt) => {
+                this.store.updateDecisionCallPromptMeta(callId, renderedPrompt.length, contractChars);
+              },
               ...(input.signal ? { signal: input.signal } : {}),
             });
-            return { ok: true as const, decision, callId, usage: capturedUsage };
+            return {
+              ok: true as const,
+              decision,
+              callId,
+              usage: capturedUsage,
+              durationMs: Math.max(0, Date.now() - startedAt),
+            };
           } catch (error) {
             const errorMessage = error instanceof Error ? error.message : String(error);
-            this.store.finishJevCallError(callId, errorMessage, capturedUsage);
+            this.store.finishJevCallError(
+              callId,
+              errorMessage,
+              capturedUsage,
+              Math.max(0, Date.now() - startedAt),
+            );
             return { ok: false as const, errorMessage };
           }
         },
@@ -1414,6 +1587,7 @@ export class LoopRunner {
           decision: gatewayRes.value.decision,
           callId: gatewayRes.value.callId,
           usage: gatewayRes.value.usage,
+          durationMs: gatewayRes.value.durationMs,
         };
       }
 
@@ -1572,6 +1746,7 @@ export class LoopRunner {
       decision: decision as unknown as Record<string, unknown>,
       lastJevReport,
       usage: outcome.usage,
+      durationMs: outcome.durationMs,
       clearPendingAdvisor: callRole === 'advisor',
     };
 
@@ -1612,27 +1787,45 @@ export class LoopRunner {
       }
 
       const invModelCfg = resolveRoleModelConfig(run, 'jev', input.model, input.effort);
-      const invPrompt = [
-        renderRunContext(jevContext),
-        '',
-        '## Investigation Directive',
-        decision.directive,
-        '',
-        'Return JSON `{ "report": "..." }` with your observed facts and concrete file paths.',
-      ].join('\n');
+      const invContractChars = computeContractChars(
+        jevContext.executionPhase === 'preparation'
+          ? (jevContext.draftContract ?? null)
+          : jevContext.contract,
+      );
 
       const invGatewayRes = await this.gateway.invoke(
         { runId: input.runId, sliceId: null },
-        async () => {
+        async (budget) => {
           const invCallId = `${input.runId}-inv-${crypto.randomUUID().slice(0, 8)}`;
+          const startedAt = Date.now();
+          const invContext: RunContext = {
+            ...jevContext,
+            callBudget: budget,
+            activeModelMeta: {
+              role: 'investigation',
+              model: invModelCfg.model,
+              effort: invModelCfg.effort,
+            },
+          };
+          const invPrompt = [
+            renderRunContext(invContext),
+            '',
+            '## Investigation Directive',
+            decision.directive,
+            '',
+            'Return JSON `{ "report": "..." }` with your observed facts and concrete file paths.',
+          ].join('\n');
           this.store.prepareInvestigationCall({
             callId: invCallId,
             runId: input.runId,
+            invocationId: this.currentInvocationId,
             sourceAttemptId: input.request.attemptId,
             parentCallId: outcome.callId,
             trigger: 'jev_investigate',
             model: invModelCfg.model,
             effort: invModelCfg.effort,
+            promptChars: invPrompt.length,
+            contractChars: invContractChars,
           });
           try {
             const invOutcome = await this.investigationRunner!.investigate({
@@ -1641,6 +1834,9 @@ export class LoopRunner {
               prompt: invPrompt,
               model: invModelCfg.model,
               effort: invModelCfg.effort,
+              onPromptRendered: (renderedPrompt) => {
+                this.store.updateDecisionCallPromptMeta(invCallId, renderedPrompt.length, invContractChars);
+              },
               ...(input.signal ? { signal: input.signal } : {}),
             });
             const reportText = invOutcome.report ?? invOutcome.rawText;
@@ -1653,6 +1849,7 @@ export class LoopRunner {
               reportText,
               errorMessage,
               usage: invOutcome.usage ?? null,
+              durationMs: Math.max(0, Date.now() - startedAt),
               clearInFlight: invOutcome.turnSettled,
             });
             return { invCallId, invOutcome };
@@ -1663,6 +1860,7 @@ export class LoopRunner {
               runId: input.runId,
               reportText: null,
               errorMessage,
+              durationMs: Math.max(0, Date.now() - startedAt),
               clearInFlight: true,
             });
             return {

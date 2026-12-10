@@ -3,12 +3,21 @@ import type { RunStore } from '../storage/run-store.js';
 
 export type BudgetExceededReason = 'max_total_model_calls_exceeded';
 
+export interface ModelBudgetSnapshot {
+  windowCallsUsed: number;
+  windowMaxCalls: number;
+  windowCallsRemaining: number;
+  cumulativeTotalCalls: number;
+  sliceModelCalls: number;
+}
+
 export type ModelGatewayOutcome<T> =
   | {
       allowed: true;
       value: T;
       totalModelCalls: number;
       sliceModelCalls: number;
+      budget: ModelBudgetSnapshot;
     }
   | {
       allowed: false;
@@ -43,9 +52,13 @@ export class ModelGateway {
     this.loopTotalCalls = 0;
   }
 
+  getWindowCallsUsed(): number {
+    return this.loopTotalCalls;
+  }
+
   async invoke<T>(
     input: { runId: string; sliceId: string | null },
-    fn: () => Promise<T>,
+    fn: (budget: ModelBudgetSnapshot) => Promise<T>,
   ): Promise<ModelGatewayOutcome<T>> {
     const counts = this.store.getModelCallCounts(input.runId, input.sliceId);
 
@@ -61,12 +74,20 @@ export class ModelGateway {
     this.loopTotalCalls += 1;
 
     const updated = this.store.incrementModelCall(input.runId, input.sliceId);
-    const value = await fn();
+    const snapshot: ModelBudgetSnapshot = {
+      windowCallsUsed: this.loopTotalCalls,
+      windowMaxCalls: this.budget.maxTotalModelCalls,
+      windowCallsRemaining: Math.max(0, this.budget.maxTotalModelCalls - this.loopTotalCalls),
+      cumulativeTotalCalls: updated.totalModelCalls,
+      sliceModelCalls: updated.sliceModelCalls,
+    };
+    const value = await fn(snapshot);
     return {
       allowed: true,
       value,
       totalModelCalls: updated.totalModelCalls,
       sliceModelCalls: updated.sliceModelCalls,
+      budget: snapshot,
     };
   }
 }

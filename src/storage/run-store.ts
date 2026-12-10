@@ -25,6 +25,25 @@ export type SliceStatus = 'pending' | 'active' | 'completed';
 export type RestoreAction = 'none' | 'keep' | 'restore_checkpoint';
 export type AgentKind = 'codex' | 'claude' | 'agy' | 'qwen' | 'ade';
 export type DecisionCallRole = 'jev' | 'advisor' | 'investigation';
+export type AttemptKind = 'worker_turn' | 'preserved_changes' | 'legacy_unknown';
+export type InvocationKind = 'run' | 'resume';
+
+export interface RunInvocationRecord {
+  invocationId: string;
+  runId: string;
+  kind: InvocationKind;
+  startedAt: string;
+  endedAt: string | null;
+  durationMs: number | null;
+  windowCallsUsed: number | null;
+  windowMaxCalls: number | null;
+  endPhase: ExecutionPhase | null;
+  endStatus: RunStatus | null;
+  haltReason: string | null;
+  observedError: string | null;
+  modelBlockedReason: string | null;
+  settled: boolean | null;
+}
 
 export interface RoleModelConfig {
   workerModel?: string | null;
@@ -90,6 +109,13 @@ export interface AttemptRecord {
   runId: string;
   sliceId: string;
   attemptNumber: number;
+  attemptKind: AttemptKind;
+  invocationId: string | null;
+  startedAt: string | null;
+  endedAt: string | null;
+  promptChars: number | null;
+  contractChars: number | null;
+  durationMs: number | null;
   facts: {
     threadId: string | null;
     turnId: string | null;
@@ -117,6 +143,8 @@ export interface VerificationRecord {
   runId: string;
   sliceId: string;
   attemptId: string;
+  invocationId: string | null;
+  commandIndex: number | null;
   phase: 'slice' | 'final_gate';
   command: string;
   exitCode: number | null;
@@ -125,6 +153,11 @@ export interface VerificationRecord {
   durationMs: number;
   stdoutExcerpt: string;
   stderrExcerpt: string;
+  stdoutLogPath: string | null;
+  stderrLogPath: string | null;
+  stdoutFileTruncated: boolean;
+  stderrFileTruncated: boolean;
+  logPersistError: string | null;
   passed: boolean;
   createdAt: string;
 }
@@ -145,6 +178,7 @@ export interface DecisionCallRecord {
   runId: string;
   kind: string;
   role: DecisionCallRole;
+  invocationId: string | null;
   sourceAttemptId: string | null;
   parentCallId: string | null;
   trigger: string;
@@ -154,6 +188,11 @@ export interface DecisionCallRecord {
   reportText: string | null;
   usage: WorkerUsage | null;
   errorMessage: string | null;
+  startedAt: string | null;
+  endedAt: string | null;
+  promptChars: number | null;
+  contractChars: number | null;
+  durationMs: number | null;
   createdAt: string;
 }
 
@@ -189,6 +228,13 @@ export interface RecordAttemptInput {
   runId: string;
   sliceId: string;
   attemptNumber: number;
+  attemptKind?: AttemptKind;
+  invocationId?: string | null;
+  startedAt?: string | null;
+  endedAt?: string | null;
+  promptChars?: number | null;
+  contractChars?: number | null;
+  durationMs?: number | null;
   threadId: string | null;
   turnId: string | null;
   parentCommitSha: string | null;
@@ -204,11 +250,45 @@ export interface RecordAttemptInput {
   clearInFlight?: boolean;
 }
 
+export interface PrepareWorkerAttemptInput {
+  attemptId: string;
+  runId: string;
+  sliceId: string;
+  attemptNumber: number;
+  invocationId?: string | null;
+  threadId: string | null;
+  promptChars?: number | null;
+  contractChars?: number | null;
+}
+
+export interface FinishWorkerAttemptInput {
+  attemptId: string;
+  runId: string;
+  threadId: string | null;
+  turnId: string | null;
+  parentCommitSha: string | null;
+  attemptCommitSha: string | null;
+  turnStatus: WorkerTurnStatus;
+  turnSettled: boolean;
+  changedPaths: string[];
+  usage: WorkerUsage | null;
+  executionError: WorkerExecutionError | null;
+  signalStatus: WorkerSignalParseStatus;
+  workerSignal: WorkerSignal | null;
+  rawMessage: string | null;
+  promptChars?: number | null;
+  contractChars?: number | null;
+  durationMs?: number | null;
+  clearInFlight?: boolean;
+}
+
 export interface RecordVerificationInput {
   verificationId: string;
   runId: string;
   sliceId: string;
   attemptId: string;
+  invocationId?: string | null;
+  commandIndex?: number | null;
   phase: 'slice' | 'final_gate';
   command: string;
   exitCode: number | null;
@@ -217,6 +297,11 @@ export interface RecordVerificationInput {
   durationMs: number;
   stdoutExcerpt: string;
   stderrExcerpt: string;
+  stdoutLogPath?: string | null;
+  stderrLogPath?: string | null;
+  stdoutFileTruncated?: boolean;
+  stderrFileTruncated?: boolean;
+  logPersistError?: string | null;
   passed: boolean;
 }
 
@@ -224,11 +309,14 @@ export interface PrepareJevCallInput {
   callId: string;
   runId: string;
   role?: DecisionCallRole;
+  invocationId?: string | null;
   sourceAttemptId: string | null;
   parentCallId: string | null;
   trigger: string;
   model: string | null;
   effort: string | null;
+  promptChars?: number | null;
+  contractChars?: number | null;
 }
 
 export interface RecordJevDecisionInput {
@@ -240,6 +328,7 @@ export interface RecordJevDecisionInput {
   restoreAction: RestoreAction;
   restoredToSha: string | null;
   usage?: WorkerUsage | null;
+  durationMs?: number | null;
   clearPendingAdvisor?: boolean;
 }
 
@@ -282,6 +371,8 @@ export class RunStore {
     if (v < 2) this.migrate1to2();
     if (v < 3) this.migrate2to3();
     if (v < 4) this.migrate3to4();
+    if (v < 5) this.migrate4to5();
+    if (v < 6) this.migrate5to6();
   }
 
   private migrate0to1(): void {
@@ -554,6 +645,127 @@ export class RunStore {
     });
   }
 
+  private migrate4to5(): void {
+    this.runTransaction(() => {
+      const attemptCols = new Set(
+        (this.db.prepare('PRAGMA table_info(attempts)').all() as SqlRow[]).map((c) => String(c.name)),
+      );
+      if (attemptCols.size > 0) {
+        if (!attemptCols.has('attempt_kind')) {
+          this.db.exec("ALTER TABLE attempts ADD COLUMN attempt_kind TEXT NOT NULL DEFAULT 'legacy_unknown'");
+        }
+        if (!attemptCols.has('invocation_id')) {
+          this.db.exec('ALTER TABLE attempts ADD COLUMN invocation_id TEXT');
+        }
+        if (!attemptCols.has('started_at')) {
+          this.db.exec('ALTER TABLE attempts ADD COLUMN started_at TEXT');
+        }
+        if (!attemptCols.has('ended_at')) {
+          this.db.exec('ALTER TABLE attempts ADD COLUMN ended_at TEXT');
+        }
+        if (!attemptCols.has('prompt_chars')) {
+          this.db.exec('ALTER TABLE attempts ADD COLUMN prompt_chars INTEGER');
+        }
+        if (!attemptCols.has('contract_chars')) {
+          this.db.exec('ALTER TABLE attempts ADD COLUMN contract_chars INTEGER');
+        }
+        if (!attemptCols.has('duration_ms')) {
+          this.db.exec('ALTER TABLE attempts ADD COLUMN duration_ms INTEGER');
+        }
+      }
+
+      const verificationCols = new Set(
+        (this.db.prepare('PRAGMA table_info(verifications)').all() as SqlRow[]).map((c) => String(c.name)),
+      );
+      if (verificationCols.size > 0) {
+        if (!verificationCols.has('invocation_id')) {
+          this.db.exec('ALTER TABLE verifications ADD COLUMN invocation_id TEXT');
+        }
+        if (!verificationCols.has('command_index')) {
+          this.db.exec('ALTER TABLE verifications ADD COLUMN command_index INTEGER');
+        }
+        if (!verificationCols.has('stdout_log_path')) {
+          this.db.exec('ALTER TABLE verifications ADD COLUMN stdout_log_path TEXT');
+        }
+        if (!verificationCols.has('stderr_log_path')) {
+          this.db.exec('ALTER TABLE verifications ADD COLUMN stderr_log_path TEXT');
+        }
+        if (!verificationCols.has('stdout_file_truncated')) {
+          this.db.exec('ALTER TABLE verifications ADD COLUMN stdout_file_truncated INTEGER NOT NULL DEFAULT 0');
+        }
+        if (!verificationCols.has('stderr_file_truncated')) {
+          this.db.exec('ALTER TABLE verifications ADD COLUMN stderr_file_truncated INTEGER NOT NULL DEFAULT 0');
+        }
+      }
+
+      const callCols = new Set(
+        (this.db.prepare('PRAGMA table_info(decision_calls)').all() as SqlRow[]).map((c) => String(c.name)),
+      );
+      if (callCols.size > 0) {
+        if (!callCols.has('invocation_id')) {
+          this.db.exec('ALTER TABLE decision_calls ADD COLUMN invocation_id TEXT');
+        }
+        if (!callCols.has('started_at')) {
+          this.db.exec('ALTER TABLE decision_calls ADD COLUMN started_at TEXT');
+        }
+        if (!callCols.has('ended_at')) {
+          this.db.exec('ALTER TABLE decision_calls ADD COLUMN ended_at TEXT');
+        }
+        if (!callCols.has('prompt_chars')) {
+          this.db.exec('ALTER TABLE decision_calls ADD COLUMN prompt_chars INTEGER');
+        }
+        if (!callCols.has('contract_chars')) {
+          this.db.exec('ALTER TABLE decision_calls ADD COLUMN contract_chars INTEGER');
+        }
+        if (!callCols.has('duration_ms')) {
+          this.db.exec('ALTER TABLE decision_calls ADD COLUMN duration_ms INTEGER');
+        }
+      }
+
+      this.db.exec(`
+        CREATE TABLE IF NOT EXISTS run_invocations (
+          invocation_id TEXT PRIMARY KEY,
+          run_id TEXT NOT NULL,
+          kind TEXT NOT NULL,
+          started_at TEXT NOT NULL,
+          ended_at TEXT,
+          duration_ms INTEGER,
+          window_calls_used INTEGER,
+          window_max_calls INTEGER,
+          end_phase TEXT,
+          end_status TEXT,
+          halt_reason TEXT,
+          observed_error TEXT,
+          model_blocked_reason TEXT,
+          settled INTEGER,
+          FOREIGN KEY (run_id) REFERENCES runs(run_id) ON DELETE CASCADE
+        )
+      `);
+
+      const fkIssues = this.db.prepare('PRAGMA foreign_key_check').all() as SqlRow[];
+      if (fkIssues.length > 0) {
+        throw new Error(`migration_v5_fk_violation:${JSON.stringify(fkIssues[0])}`);
+      }
+      this.db.exec('PRAGMA user_version = 5');
+    });
+  }
+
+  private migrate5to6(): void {
+    this.runTransaction(() => {
+      const verificationCols = new Set(
+        (this.db.prepare('PRAGMA table_info(verifications)').all() as SqlRow[]).map((c) => String(c.name)),
+      );
+      if (verificationCols.size > 0 && !verificationCols.has('log_persist_error')) {
+        this.db.exec('ALTER TABLE verifications ADD COLUMN log_persist_error TEXT');
+      }
+      const fkIssues = this.db.prepare('PRAGMA foreign_key_check').all() as SqlRow[];
+      if (fkIssues.length > 0) {
+        throw new Error(`migration_v6_fk_violation:${JSON.stringify(fkIssues[0])}`);
+      }
+      this.db.exec('PRAGMA user_version = 6');
+    });
+  }
+
   private runTransaction<T>(fn: () => T): T {
     this.db.exec('BEGIN IMMEDIATE');
     try {
@@ -679,16 +891,162 @@ export class RunStore {
     });
   }
 
-  recordAttempt(input: RecordAttemptInput): void {
+  startInvocation(input: {
+    invocationId: string;
+    runId: string;
+    kind: InvocationKind;
+    windowMaxCalls: number;
+  }): void {
+    const ts = nowIso();
+    this.db.prepare(`
+      INSERT INTO run_invocations (
+        invocation_id, run_id, kind, started_at, window_max_calls
+      ) VALUES (?, ?, ?, ?, ?)
+    `).run(input.invocationId, input.runId, input.kind, ts, input.windowMaxCalls);
+  }
+
+  finishInvocation(input: {
+    invocationId: string;
+    windowCallsUsed: number;
+    windowMaxCalls: number;
+    endPhase: ExecutionPhase;
+    endStatus: RunStatus;
+    haltReason: string | null;
+    observedError: string | null;
+    modelBlockedReason: string | null;
+    settled: boolean;
+  }): void {
+    const ts = nowIso();
+    const row = this.db.prepare(
+      'SELECT started_at FROM run_invocations WHERE invocation_id = ?',
+    ).get(input.invocationId) as SqlRow | undefined;
+    const startedMs = row && typeof row.started_at === 'string' ? Date.parse(row.started_at) : NaN;
+    const durationMs = Number.isFinite(startedMs) ? Math.max(0, Date.parse(ts) - startedMs) : null;
+    this.db.prepare(`
+      UPDATE run_invocations
+      SET ended_at = ?, duration_ms = ?, window_calls_used = ?, window_max_calls = ?,
+          end_phase = ?, end_status = ?, halt_reason = ?, observed_error = ?,
+          model_blocked_reason = ?, settled = ?
+      WHERE invocation_id = ?
+    `).run(
+      ts,
+      durationMs,
+      input.windowCallsUsed,
+      input.windowMaxCalls,
+      input.endPhase,
+      input.endStatus,
+      input.haltReason,
+      input.observedError,
+      input.modelBlockedReason,
+      input.settled ? 1 : 0,
+      input.invocationId,
+    );
+  }
+
+  listInvocations(runId: string): RunInvocationRecord[] {
+    const rows = this.db.prepare(
+      'SELECT * FROM run_invocations WHERE run_id = ? ORDER BY rowid ASC',
+    ).all(runId) as SqlRow[];
+    return rows.map((row) => ({
+      invocationId: String(row.invocation_id),
+      runId: String(row.run_id),
+      kind: String(row.kind) as InvocationKind,
+      startedAt: String(row.started_at),
+      endedAt: strOrNull(row.ended_at),
+      durationMs: row.duration_ms === null || row.duration_ms === undefined ? null : Number(row.duration_ms),
+      windowCallsUsed: row.window_calls_used === null || row.window_calls_used === undefined ? null : Number(row.window_calls_used),
+      windowMaxCalls: row.window_max_calls === null || row.window_max_calls === undefined ? null : Number(row.window_max_calls),
+      endPhase: strOrNull(row.end_phase) as ExecutionPhase | null,
+      endStatus: strOrNull(row.end_status) as RunStatus | null,
+      haltReason: strOrNull(row.halt_reason),
+      observedError: strOrNull(row.observed_error),
+      modelBlockedReason: strOrNull(row.model_blocked_reason),
+      settled: row.settled === null || row.settled === undefined ? null : Number(row.settled) === 1,
+    }));
+  }
+
+  prepareWorkerAttempt(input: PrepareWorkerAttemptInput): void {
+    const timestamp = nowIso();
+    this.runTransaction(() => {
+      this.db.prepare(
+        'INSERT INTO attempts (attempt_id,run_id,slice_id,attempt_number,attempt_kind,invocation_id,' +
+        'started_at,ended_at,prompt_chars,contract_chars,duration_ms,thread_id,turn_id,' +
+        'parent_commit_sha,attempt_commit_sha,turn_status,turn_settled,changed_paths_json,mutated_paths_json,' +
+        "usage_json,execution_error_json,signal_status,worker_signal_json,raw_message,restore_action,restored_to_sha,created_at) " +
+        "VALUES (?,?,?,?,'worker_turn',?,?,NULL,?,?,NULL,?,NULL,NULL,NULL,'unknown',0,'[]','[]',NULL,NULL,'missing',NULL,NULL,'none',NULL,?)",
+      ).run(
+        input.attemptId,
+        input.runId,
+        input.sliceId,
+        input.attemptNumber,
+        input.invocationId ?? null,
+        timestamp,
+        input.promptChars ?? null,
+        input.contractChars ?? null,
+        input.threadId,
+        timestamp,
+      );
+      this.db.prepare(
+        'UPDATE runs SET in_flight_attempt_id = ?, updated_at = ? WHERE run_id = ?',
+      ).run(input.attemptId, timestamp, input.runId);
+    });
+  }
+
+  finishWorkerAttempt(input: FinishWorkerAttemptInput): void {
     const timestamp = nowIso();
     const shouldClear = input.clearInFlight !== false;
     this.runTransaction(() => {
+      this.db.prepare(`
+        UPDATE attempts
+        SET thread_id = ?, turn_id = ?, parent_commit_sha = ?, attempt_commit_sha = ?,
+            turn_status = ?, turn_settled = ?, changed_paths_json = ?,
+            usage_json = ?, execution_error_json = ?, signal_status = ?,
+            worker_signal_json = ?, raw_message = ?,
+            ended_at = ?, duration_ms = ?,
+            prompt_chars = COALESCE(?, prompt_chars),
+            contract_chars = COALESCE(?, contract_chars)
+        WHERE attempt_id = ?
+      `).run(
+        input.threadId,
+        input.turnId,
+        input.parentCommitSha,
+        input.attemptCommitSha,
+        input.turnStatus,
+        input.turnSettled ? 1 : 0,
+        JSON.stringify(input.changedPaths),
+        input.usage ? JSON.stringify(input.usage) : null,
+        input.executionError ? JSON.stringify(input.executionError) : null,
+        input.signalStatus,
+        input.workerSignal ? JSON.stringify(input.workerSignal) : null,
+        input.rawMessage,
+        timestamp,
+        input.durationMs ?? null,
+        input.promptChars ?? null,
+        input.contractChars ?? null,
+        input.attemptId,
+      );
+      if (shouldClear) {
+        this.db.prepare('UPDATE runs SET in_flight_attempt_id = NULL, updated_at = ? WHERE run_id = ?').run(timestamp, input.runId);
+      }
+    });
+  }
+
+  recordAttempt(input: RecordAttemptInput): void {
+    const timestamp = nowIso();
+    const shouldClear = input.clearInFlight !== false;
+    const attemptKind: AttemptKind = input.attemptKind ?? 'worker_turn';
+    this.runTransaction(() => {
       this.db.prepare(
-        'INSERT INTO attempts (attempt_id,run_id,slice_id,attempt_number,thread_id,turn_id,' +
+        'INSERT INTO attempts (attempt_id,run_id,slice_id,attempt_number,attempt_kind,invocation_id,' +
+        'started_at,ended_at,prompt_chars,contract_chars,duration_ms,thread_id,turn_id,' +
         'parent_commit_sha,attempt_commit_sha,turn_status,turn_settled,changed_paths_json,mutated_paths_json,' +
-        "usage_json,execution_error_json,signal_status,worker_signal_json,raw_message,restore_action,restored_to_sha,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,'[]',?,?,?,?,?,'none',NULL,?)",
+        "usage_json,execution_error_json,signal_status,worker_signal_json,raw_message,restore_action,restored_to_sha,created_at) " +
+        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'[]',?,?,?,?,?,'none',NULL,?)",
       ).run(
         input.attemptId, input.runId, input.sliceId, input.attemptNumber,
+        attemptKind, input.invocationId ?? null,
+        input.startedAt ?? timestamp, input.endedAt ?? timestamp,
+        input.promptChars ?? null, input.contractChars ?? null, input.durationMs ?? null,
         input.threadId, input.turnId, input.parentCommitSha, input.attemptCommitSha,
         input.turnStatus, input.turnSettled ? 1 : 0, JSON.stringify(input.changedPaths),
         input.usage ? JSON.stringify(input.usage) : null,
@@ -710,24 +1068,38 @@ export class RunStore {
     const ts = nowIso();
     const role: DecisionCallRole = input.role ?? 'jev';
     this.db.prepare(
-      'INSERT INTO decision_calls (call_id,run_id,kind,role,source_attempt_id,parent_call_id,' +
-      'trigger,model,effort,created_at) VALUES (?,?,\'jev\',?,?,?,?,?,?,?)'
-    ).run(input.callId, input.runId, role, input.sourceAttemptId, input.parentCallId,
-      input.trigger, input.model, input.effort, ts);
+      'INSERT INTO decision_calls (call_id,run_id,kind,role,invocation_id,source_attempt_id,parent_call_id,' +
+      "trigger,model,effort,started_at,prompt_chars,contract_chars,created_at) VALUES (?,?,'jev',?,?,?,?,?,?,?,?,?,?,?)"
+    ).run(
+      input.callId, input.runId, role, input.invocationId ?? null,
+      input.sourceAttemptId, input.parentCallId,
+      input.trigger, input.model, input.effort,
+      ts, input.promptChars ?? null, input.contractChars ?? null, ts,
+    );
   }
 
   prepareInvestigationCall(input: PrepareJevCallInput): void {
     const ts = nowIso();
     this.runTransaction(() => {
       this.db.prepare(
-        'INSERT INTO decision_calls (call_id,run_id,kind,role,source_attempt_id,parent_call_id,' +
-        'trigger,model,effort,created_at) VALUES (?,?,\'investigation\',\'investigation\',?,?,?,?,?,?)'
-      ).run(input.callId, input.runId, input.sourceAttemptId, input.parentCallId,
-        input.trigger, input.model, input.effort, ts);
+        'INSERT INTO decision_calls (call_id,run_id,kind,role,invocation_id,source_attempt_id,parent_call_id,' +
+        "trigger,model,effort,started_at,prompt_chars,contract_chars,created_at) VALUES (?,?,'investigation','investigation',?,?,?,?,?,?,?,?,?,?)"
+      ).run(
+        input.callId, input.runId, input.invocationId ?? null,
+        input.sourceAttemptId, input.parentCallId,
+        input.trigger, input.model, input.effort,
+        ts, input.promptChars ?? null, input.contractChars ?? null, ts,
+      );
       this.db.prepare(
         'UPDATE runs SET in_flight_attempt_id = ?, needs_jev_on_resume = 1, updated_at = ? WHERE run_id = ?'
       ).run(`${input.callId}:investigation`, ts, input.runId);
     });
+  }
+
+  updateDecisionCallPromptMeta(callId: string, promptChars: number | null, contractChars: number | null): void {
+    this.db.prepare(
+      'UPDATE decision_calls SET prompt_chars = COALESCE(?, prompt_chars), contract_chars = COALESCE(?, contract_chars) WHERE call_id = ?'
+    ).run(promptChars, contractChars, callId);
   }
 
   finishInvestigationCall(input: {
@@ -736,13 +1108,21 @@ export class RunStore {
     reportText: string | null;
     errorMessage?: string | null;
     usage?: WorkerUsage | null;
+    durationMs?: number | null;
     clearInFlight?: boolean;
   }): void {
     const ts = nowIso();
     this.runTransaction(() => {
       this.db.prepare(
-        'UPDATE decision_calls SET report_text = ?, error_message = ?, usage_json = ? WHERE call_id = ?'
-      ).run(input.reportText, input.errorMessage ?? null, input.usage ? JSON.stringify(input.usage) : null, input.callId);
+        'UPDATE decision_calls SET report_text = ?, error_message = ?, usage_json = ?, ended_at = ?, duration_ms = COALESCE(?, duration_ms) WHERE call_id = ?'
+      ).run(
+        input.reportText,
+        input.errorMessage ?? null,
+        input.usage ? JSON.stringify(input.usage) : null,
+        ts,
+        input.durationMs ?? null,
+        input.callId,
+      );
       if (input.clearInFlight === true && input.runId) {
         this.db.prepare(
           'UPDATE runs SET in_flight_attempt_id = NULL, updated_at = ? WHERE run_id = ?'
@@ -759,6 +1139,7 @@ export class RunStore {
       runId: String(row.run_id),
       kind,
       role: (strOrNull(row.role) ?? defaultRole) as DecisionCallRole,
+      invocationId: strOrNull(row.invocation_id),
       sourceAttemptId: strOrNull(row.source_attempt_id),
       parentCallId: strOrNull(row.parent_call_id),
       trigger: String(row.trigger),
@@ -768,6 +1149,11 @@ export class RunStore {
       reportText: strOrNull(row.report_text),
       usage: parseJson<WorkerUsage | null>(row.usage_json, null),
       errorMessage: strOrNull(row.error_message),
+      startedAt: strOrNull(row.started_at),
+      endedAt: strOrNull(row.ended_at),
+      promptChars: row.prompt_chars === null || row.prompt_chars === undefined ? null : Number(row.prompt_chars),
+      contractChars: row.contract_chars === null || row.contract_chars === undefined ? null : Number(row.contract_chars),
+      durationMs: row.duration_ms === null || row.duration_ms === undefined ? null : Number(row.duration_ms),
       createdAt: String(row.created_at),
     };
   }
@@ -859,10 +1245,11 @@ export class RunStore {
     });
   }
 
-  finishJevCallError(callId: string, errorMessage: string, usage?: WorkerUsage | null): void {
+  finishJevCallError(callId: string, errorMessage: string, usage?: WorkerUsage | null, durationMs?: number | null): void {
+    const ts = nowIso();
     this.db.prepare(
-      'UPDATE decision_calls SET error_message = ?, usage_json = COALESCE(?, usage_json) WHERE call_id = ?'
-    ).run(errorMessage, usage ? JSON.stringify(usage) : null, callId);
+      'UPDATE decision_calls SET error_message = ?, usage_json = COALESCE(?, usage_json), ended_at = ?, duration_ms = COALESCE(?, duration_ms) WHERE call_id = ?'
+    ).run(errorMessage, usage ? JSON.stringify(usage) : null, ts, durationMs ?? null, callId);
   }
 
   recordJevDecision(input: RecordJevDecisionInput): void {
@@ -875,10 +1262,12 @@ export class RunStore {
   /** Single write path for closing a prepared call with its decision. Callers own the transaction. */
   private closeJevCallWithDecision(input: RecordJevDecisionInput, ts: string): void {
     this.db.prepare(
-      'UPDATE decision_calls SET decision_json = ?, usage_json = COALESCE(?, usage_json) WHERE call_id = ?'
+      'UPDATE decision_calls SET decision_json = ?, usage_json = COALESCE(?, usage_json), ended_at = ?, duration_ms = COALESCE(?, duration_ms) WHERE call_id = ?'
     ).run(
       JSON.stringify(input.decision),
       input.usage ? JSON.stringify(input.usage) : null,
+      ts,
+      input.durationMs ?? null,
       input.callId,
     );
     if (input.clearPendingAdvisor === true) {
@@ -918,17 +1307,21 @@ export class RunStore {
     this.runTransaction(() => {
       const stmt = this.db.prepare(`
         INSERT INTO verifications (
-          verification_id, run_id, slice_id, attempt_id, phase, command,
+          verification_id, run_id, slice_id, attempt_id, invocation_id, command_index, phase, command,
           exit_code, timed_out, process_settled, duration_ms, stdout_excerpt, stderr_excerpt,
-          passed, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          stdout_log_path, stderr_log_path, stdout_file_truncated, stderr_file_truncated,
+          log_persist_error, passed, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `);
-      for (const item of records) {
+      for (let idx = 0; idx < records.length; idx += 1) {
+        const item = records[idx]!;
         stmt.run(
           item.verificationId,
           item.runId,
           item.sliceId,
           item.attemptId,
+          item.invocationId ?? null,
+          item.commandIndex ?? idx,
           item.phase,
           item.command,
           item.exitCode,
@@ -937,6 +1330,11 @@ export class RunStore {
           item.durationMs,
           item.stdoutExcerpt,
           item.stderrExcerpt,
+          item.stdoutLogPath ?? null,
+          item.stderrLogPath ?? null,
+          item.stdoutFileTruncated ? 1 : 0,
+          item.stderrFileTruncated ? 1 : 0,
+          item.logPersistError ?? null,
           item.passed ? 1 : 0,
           timestamp,
         );
@@ -1102,6 +1500,13 @@ export class RunStore {
         runId: String(row.run_id),
         sliceId: String(row.slice_id),
         attemptNumber: Number(row.attempt_number),
+        attemptKind: (strOrNull(row.attempt_kind) ?? 'legacy_unknown') as AttemptKind,
+        invocationId: strOrNull(row.invocation_id),
+        startedAt: strOrNull(row.started_at),
+        endedAt: strOrNull(row.ended_at),
+        promptChars: row.prompt_chars === null || row.prompt_chars === undefined ? null : Number(row.prompt_chars),
+        contractChars: row.contract_chars === null || row.contract_chars === undefined ? null : Number(row.contract_chars),
+        durationMs: row.duration_ms === null || row.duration_ms === undefined ? null : Number(row.duration_ms),
         facts: {
           threadId: strOrNull(row.thread_id),
           turnId: strOrNull(row.turn_id),
@@ -1128,6 +1533,8 @@ export class RunStore {
         runId: String(row.run_id),
         sliceId: String(row.slice_id),
         attemptId: String(row.attempt_id),
+        invocationId: strOrNull(row.invocation_id),
+        commandIndex: row.command_index === null || row.command_index === undefined ? null : Number(row.command_index),
         phase: String(row.phase) as 'slice' | 'final_gate',
         command: String(row.command),
         exitCode: row.exit_code === null || row.exit_code === undefined ? null : Number(row.exit_code),
@@ -1136,6 +1543,11 @@ export class RunStore {
         durationMs: Number(row.duration_ms),
         stdoutExcerpt: String(row.stdout_excerpt ?? ''),
         stderrExcerpt: String(row.stderr_excerpt ?? ''),
+        stdoutLogPath: strOrNull(row.stdout_log_path),
+        stderrLogPath: strOrNull(row.stderr_log_path),
+        stdoutFileTruncated: Number(row.stdout_file_truncated ?? 0) === 1,
+        stderrFileTruncated: Number(row.stderr_file_truncated ?? 0) === 1,
+        logPersistError: strOrNull(row.log_persist_error),
         passed: Number(row.passed) === 1,
         createdAt: String(row.created_at),
       })),

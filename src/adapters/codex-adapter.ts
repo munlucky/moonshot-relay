@@ -607,9 +607,29 @@ export class CodexWorkerAdapter implements WorkerAdapter, ReadOnlyStructuredRunn
       }
     }));
 
+    const MAX_STDERR_TAIL_CHARS = 4_096;
+    let stderrTail = '';
+    const appendStderrTail = (chunk: string): void => {
+      if (!chunk) return;
+      if (chunk.length >= MAX_STDERR_TAIL_CHARS) {
+        stderrTail = chunk.slice(-MAX_STDERR_TAIL_CHARS);
+      } else {
+        stderrTail = (stderrTail + chunk).slice(-MAX_STDERR_TAIL_CHARS);
+      }
+    };
+    const attachStderrTail = (err: WorkerExecutionError | null): WorkerExecutionError | null => {
+      if (!err) return null;
+      const trimmed = stderrTail.trim();
+      if (!trimmed) return err;
+      return {
+        ...err,
+        message: `${err.message}\nstderr tail:\n${trimmed}`,
+      };
+    };
+
     child.stderr.setEncoding('utf8');
-    child.stderr.on('data', () => {
-      // Drain stderr so child never blocks on pipe buffer
+    child.stderr.on('data', (chunk: string) => {
+      appendStderrTail(chunk);
     });
 
     child.on('error', (err) => {
@@ -820,10 +840,10 @@ export class CodexWorkerAdapter implements WorkerAdapter, ReadOnlyStructuredRunn
         status: 'unknown',
         turnSettled: false,
         usage,
-        executionError: {
+        executionError: attachStderrTail({
           code: 'codex_turn_settlement_unconfirmed',
           message: 'Owned Codex app-server did not confirm close after turn/interrupt',
-        },
+        }),
         finalMessageText,
       };
     }
@@ -834,7 +854,7 @@ export class CodexWorkerAdapter implements WorkerAdapter, ReadOnlyStructuredRunn
       status: finalStatus,
       turnSettled: true,
       usage,
-      executionError,
+      executionError: attachStderrTail(executionError),
       finalMessageText,
     };
   }

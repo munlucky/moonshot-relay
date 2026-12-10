@@ -2,6 +2,15 @@ import type { ConditionalNote, VerificationCheckSummary } from '../contracts/pol
 import type { SliceDefinition, TaskContract } from '../contracts/task-contract.js';
 import type { WorkerExecutionError, WorkerSignal } from '../contracts/worker-contract.js';
 import type { ExecutionPhase } from '../storage/run-store.js';
+import type { ModelBudgetSnapshot } from './model-gateway.js';
+
+export type ActiveModelRole = 'worker' | 'jev' | 'advisor' | 'investigation';
+
+export interface ActiveModelMeta {
+  role: ActiveModelRole;
+  model: string | null;
+  effort: string | null;
+}
 
 export type ContextTarget = 'worker' | 'jev';
 
@@ -52,6 +61,8 @@ interface RunContextCommon {
     readOnlyInspectionOnly: boolean;
   } | null;
   conditionalNotes: readonly ConditionalNote[];
+  callBudget?: ModelBudgetSnapshot | null;
+  activeModelMeta?: ActiveModelMeta | null;
   directive: string;
 }
 
@@ -136,16 +147,59 @@ const renderContractBody = (contract: TaskContract, heading: string): string[] =
   return lines;
 };
 
+export function renderRuntimeCallMetaSection(input: {
+  callBudget?: ModelBudgetSnapshot | null;
+  activeModelMeta?: ActiveModelMeta | null;
+}): string {
+  const lines: string[] = [];
+  if (!input.callBudget && !input.activeModelMeta) return '';
+  lines.push('## Call Budget & Active Model');
+  if (input.callBudget) {
+    lines.push(
+      `- Current Window Model Calls (including this call): ${input.callBudget.windowCallsUsed} / ${input.callBudget.windowMaxCalls} (${input.callBudget.windowCallsRemaining} remaining after this call)`,
+    );
+    lines.push(`- Cumulative Run Model Calls (across resumes): ${input.callBudget.cumulativeTotalCalls}`);
+  }
+  if (input.activeModelMeta) {
+    lines.push(
+      `- Active Role Config: role=${input.activeModelMeta.role}, model=${input.activeModelMeta.model ?? '(default)'}, effort=${input.activeModelMeta.effort ?? '(default)'}`,
+    );
+  }
+  return lines.join('\n');
+}
+
+const indentBlock = (text: string, prefix = '    '): string[] => (
+  text.split('\n').map((line) => `${prefix}${line}`)
+);
+
 const renderChecks = (checks: readonly VerificationCheckSummary[]): string[] => {
   if (checks.length === 0) return [];
   const lines: string[] = ['### Verification Results'];
   for (const check of checks) {
+    const durationPart = check.durationMs !== undefined ? `, durationMs=${check.durationMs}` : '';
     lines.push(
-      `- [${check.passed ? 'PASS' : 'FAIL'}] \`${check.command}\` (exit=${check.exitCode ?? 'null'}, timedOut=${check.timedOut})`,
+      `- [${check.passed ? 'PASS' : 'FAIL'}] \`${check.command}\` (exit=${check.exitCode ?? 'null'}, timedOut=${check.timedOut}${durationPart})`,
     );
+    if (check.logPersistError) {
+      lines.push(`  log persistence error: ${check.logPersistError}`);
+    }
     if (!check.passed) {
-      if (check.stderrExcerpt) lines.push(`  stderr: ${check.stderrExcerpt.replace(/\s+/g, ' ').slice(0, 400)}`);
-      if (check.stdoutExcerpt) lines.push(`  stdout: ${check.stdoutExcerpt.replace(/\s+/g, ' ').slice(0, 400)}`);
+      if (check.stderrLogPath) {
+        const label = check.stderrFileTruncated ? 'stderr log (truncated at cap)' : 'stderr full log';
+        lines.push(`  ${label}: ${check.stderrLogPath}`);
+      }
+      if (check.stderrExcerpt) {
+        lines.push('  stderr excerpt:');
+        lines.push(...indentBlock(check.stderrExcerpt));
+      }
+      if (check.stdoutLogPath) {
+        const label = check.stdoutFileTruncated ? 'stdout log (truncated at cap)' : 'stdout full log';
+        lines.push(`  ${label}: ${check.stdoutLogPath}`);
+      }
+      if (check.stdoutExcerpt) {
+        lines.push('  stdout excerpt:');
+        lines.push(...indentBlock(check.stdoutExcerpt));
+      }
     }
   }
   return lines;
@@ -278,11 +332,38 @@ export function renderRunContext(ctx: RunContext): string {
       if (ctx.activeSlice.targetPaths.length > 0) {
         lines.push(`- Target Paths: ${ctx.activeSlice.targetPaths.join(', ')}`);
       }
+      if (ctx.activeSlice.skipVerification) {
+        lines.push('- Slice Verification: skipVerification=true');
+      } else if (ctx.activeSlice.verificationCommands.length > 0) {
+        lines.push(
+          `- Slice Verification Commands: ${ctx.activeSlice.verificationCommands.map((c) => `\`${c.command}\` (timeoutMs=${c.timeoutMs})`).join('; ')}`,
+        );
+      } else {
+        lines.push('- Slice Verification Commands: (none)');
+      }
     } else {
       lines.push(`- Phase: ${phase} (all slices completed)`);
     }
+    if (ctx.contract.finalGateSkipVerification) {
+      lines.push('- Final Gate Verification: finalGateSkipVerification=true');
+    } else if (ctx.contract.finalGateCommands.length > 0) {
+      lines.push(
+        `- Final Gate Commands: ${ctx.contract.finalGateCommands.map((c) => `\`${c.command}\` (timeoutMs=${c.timeoutMs})`).join('; ')}`,
+      );
+    } else {
+      lines.push('- Final Gate Commands: (none)');
+    }
   }
   lines.push('');
+
+  const runtimeMetaSection = renderRuntimeCallMetaSection({
+    callBudget: ctx.callBudget ?? null,
+    activeModelMeta: ctx.activeModelMeta ?? null,
+  });
+  if (runtimeMetaSection) {
+    lines.push(runtimeMetaSection);
+    lines.push('');
+  }
 
   if (ctx.investigations && ctx.investigations.length > 0) {
     lines.push('## Investigation Reports');

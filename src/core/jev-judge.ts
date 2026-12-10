@@ -57,6 +57,7 @@ export interface JevJudgeInput {
   effort?: string | null;
   signal?: AbortSignal;
   onUsage?: (usage: WorkerUsage | null) => void;
+  onPromptRendered?: (prompt: string) => void;
 }
 
 export interface JevJudge {
@@ -70,6 +71,7 @@ export interface InvestigationInput {
   model?: string | null;
   effort?: string | null;
   signal?: AbortSignal;
+  onPromptRendered?: (prompt: string) => void;
 }
 
 export interface InvestigationOutcome {
@@ -493,6 +495,7 @@ export class CodexJevJudge implements JevJudge {
       allowAdvisorEscalation: input.context.allowAdvisorEscalation === true,
     });
     const prompt = renderRunContext({ ...input.context, target: 'jev' } as RunContext);
+    input.onPromptRendered?.(prompt);
     const outcome = await this.runner.runStructuredReadOnlyTurn({
       runId: input.runId,
       cwd: input.worktreePath,
@@ -532,6 +535,7 @@ export class CodexInvestigationRunner implements InvestigationRunner {
   }
 
   async investigate(input: InvestigationInput): Promise<InvestigationOutcome> {
+    input.onPromptRendered?.(input.prompt);
     const outcome = await this.runner.runStructuredReadOnlyTurn({
       runId: input.runId,
       cwd: input.worktreePath,

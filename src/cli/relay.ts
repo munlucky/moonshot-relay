@@ -24,6 +24,11 @@ import {
   type InstallScope,
   type RulesMode,
 } from '../install/account-root-sync.js';
+import {
+  buildRunTimeline,
+  summarizeRunInvocations,
+  summarizeRunUsageByRole,
+} from '../storage/run-observability.js';
 import { RunStore, type AgentKind, type RoleModelConfig } from '../storage/run-store.js';
 import { removeRunWorktree } from '../workspace/run-worktree.js';
 
@@ -122,7 +127,7 @@ const usageText = (): string => [
   'Commands:',
   '  run     --repo <dir> (--contract <dir> | --request-file <file>) [--state-dir <dir>] [--run-id <id>] [--agent <codex|claude|agy|qwen|ade>] [--base-ref <ref>] [--model <id>] [--effort <level>] [--worker-model <id>] [--worker-effort <level>] [--jev-model <id>] [--jev-effort <level>] [--advisor-model <id>] [--advisor-effort <level>] [--land] [--target-branch <branch>] [--json]',
   '  resume  --run-id <id> [--state-dir <dir>] [--answer <text>] [--confirm-settled] [--model <id>] [--effort <level>] [--worker-model <id>] [--worker-effort <level>] [--jev-model <id>] [--jev-effort <level>] [--advisor-model <id>] [--advisor-effort <level>] [--land] [--json]',
-  '  status  [--run-id <id>] [--state-dir <dir>] [--json]',
+  '  status  [--run-id <id>] [--state-dir <dir>] [--timeline] [--json]',
   '  clean   --run-id <id> [--state-dir <dir>] [--json]',
   '  install [--scope <harness|all>] [--runtime <all|agy|codex|claude>] [--rules-mode <merge|overwrite>] [--dry-run] [--link-bin] [--state-dir <dir>] [--home-dir <dir>] [--json]',
 ].join('\n');
@@ -191,12 +196,18 @@ export async function runRelayCli(
   try {
     if (command === 'status') {
       const runId = getArgValue(argv, '--run-id');
+      const includeTimeline = argv.includes('--timeline');
       if (runId) {
         const snapshot = store.getRunSnapshot(runId);
         if (!snapshot) {
           emitError(`Run not found: ${runId}`);
           return { exitCode: 1 };
         }
+        const decisionCallRecords = store.listDecisionCalls(runId);
+        const invocationRecords = store.listInvocations(runId);
+        const usageByRole = summarizeRunUsageByRole(snapshot, decisionCallRecords);
+        const invocations = summarizeRunInvocations(invocationRecords);
+        const verificationsPassed = snapshot.verifications.filter((v) => v.passed).length;
         const summary = {
           runId: snapshot.run.runId,
           status: snapshot.run.status,
@@ -216,14 +227,26 @@ export async function runRelayCli(
           landReason: snapshot.run.landReason,
           worktreePath: snapshot.run.worktreePath,
           attempts: snapshot.attempts.length,
-          decisionCalls: store.listDecisionCalls(runId).map((c) => ({
+          usageByRole,
+          invocations,
+          verifications: {
+            total: snapshot.verifications.length,
+            passed: verificationsPassed,
+            failed: snapshot.verifications.length - verificationsPassed,
+          },
+          decisionCalls: decisionCallRecords.map((c) => ({
             callId: c.callId,
             kind: c.kind,
             role: c.role,
+            invocationId: c.invocationId,
+            sourceAttemptId: c.sourceAttemptId,
             model: c.model,
             effort: c.effort,
             trigger: c.trigger,
             parentCallId: c.parentCallId,
+            promptChars: c.promptChars,
+            contractChars: c.contractChars,
+            durationMs: c.durationMs,
             usage: c.usage,
             errorMessage: c.errorMessage,
           })),
@@ -234,6 +257,16 @@ export async function runRelayCli(
             modelCalls: s.modelCalls,
             verifiedCommitSha: s.verifiedCommitSha,
           })),
+          ...(includeTimeline
+            ? {
+                timeline: buildRunTimeline({
+                  attempts: snapshot.attempts,
+                  verifications: snapshot.verifications,
+                  decisionCalls: decisionCallRecords,
+                  invocations: invocationRecords,
+                }),
+              }
+            : {}),
         };
         emitOutput(asJson ? JSON.stringify(summary) : JSON.stringify(summary, null, 2));
         return { exitCode: 0, payload: summary };
