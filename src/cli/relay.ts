@@ -18,6 +18,12 @@ import {
   type JevJudge,
 } from '../core/jev-judge.js';
 import { LoopRunner } from '../core/loop-runner.js';
+import {
+  parseInstallRuntimes,
+  runAccountRootInstall,
+  type InstallScope,
+  type RulesMode,
+} from '../install/account-root-sync.js';
 import { RunStore, type AgentKind, type RoleModelConfig } from '../storage/run-store.js';
 import { removeRunWorktree } from '../workspace/run-worktree.js';
 
@@ -118,6 +124,7 @@ const usageText = (): string => [
   '  resume  --run-id <id> [--state-dir <dir>] [--answer <text>] [--confirm-settled] [--model <id>] [--effort <level>] [--worker-model <id>] [--worker-effort <level>] [--jev-model <id>] [--jev-effort <level>] [--advisor-model <id>] [--advisor-effort <level>] [--land] [--json]',
   '  status  [--run-id <id>] [--state-dir <dir>] [--json]',
   '  clean   --run-id <id> [--state-dir <dir>] [--json]',
+  '  install [--scope <harness|all>] [--runtime <all|agy|codex|claude>] [--rules-mode <merge|overwrite>] [--dry-run] [--link-bin] [--state-dir <dir>] [--home-dir <dir>] [--json]',
 ].join('\n');
 
 export async function runRelayCli(
@@ -137,6 +144,46 @@ export async function runRelayCli(
   }
 
   const stateDir = path.resolve(getArgValue(argv, '--state-dir') ?? defaultStateDir(env));
+
+  if (command === 'install') {
+    const rawScope = (getArgValue(argv, '--scope') ?? 'harness').trim().toLowerCase();
+    if (rawScope !== 'harness' && rawScope !== 'all') {
+      emitError(`Invalid --scope value "${rawScope}". Expected one of: harness, all`);
+      return { exitCode: 1 };
+    }
+    const scope: InstallScope = rawScope;
+
+    const rawRuntime = getArgValue(argv, '--runtime');
+    const runtimes = parseInstallRuntimes(rawRuntime);
+    if (!runtimes) {
+      emitError(`Invalid --runtime value "${rawRuntime}". Expected one of: all, agy, codex, claude`);
+      return { exitCode: 1 };
+    }
+
+    const rawRulesMode = (getArgValue(argv, '--rules-mode') ?? 'merge').trim().toLowerCase();
+    if (rawRulesMode !== 'merge' && rawRulesMode !== 'overwrite') {
+      emitError(`Invalid --rules-mode value "${rawRulesMode}". Expected one of: merge, overwrite`);
+      return { exitCode: 1 };
+    }
+    const rulesMode: RulesMode = rawRulesMode;
+
+    const dryRun = argv.includes('--dry-run');
+    const linkBin = argv.includes('--link-bin');
+    const homeDir = getArgValue(argv, '--home-dir') ?? undefined;
+    const result = await runAccountRootInstall({
+      scope,
+      runtimes,
+      rulesMode,
+      dryRun,
+      linkBin,
+      stateDir,
+      ...(homeDir ? { homeDir } : {}),
+      env,
+    });
+    emitOutput(asJson ? JSON.stringify(result) : JSON.stringify(result, null, 2));
+    return { exitCode: 0, payload: result };
+  }
+
   const dbPath = path.join(stateDir, 'relay.sqlite');
   const worktreesRoot = path.join(stateDir, 'worktrees');
   const store = new RunStore(dbPath);

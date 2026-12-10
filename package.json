@@ -10,12 +10,16 @@
     "typecheck": "tsc --noEmit",
     "build": "node -e \"import('node:fs/promises').then(fs => fs.rm('dist', { recursive: true, force: true }))\" && tsc",
     "test": "npm run build && node --test \"dist/tests/*.test.js\"",
-    "relay": "node dist/src/cli/relay.js"
+    "relay": "node dist/src/cli/relay.js",
+    "sync:harness": "node dist/src/cli/relay.js install --scope harness",
+    "sync:all": "node dist/src/cli/relay.js install --scope all",
+    "sync:all:overwrite": "node dist/src/cli/relay.js install --scope all --rules-mode overwrite"
   },
   "files": [
     "AGENTS.md",
     "README.md",
     "docs/",
+    "profiles/",
     "skills/",
     "dist/src/"
   ],

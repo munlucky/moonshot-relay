@@ -152,11 +152,38 @@ npm run relay -- resume --run-id greeting-001 --state-dir C:/dev/relay-v2-state 
 
 ## 채팅 스킬로 실행 (`/moonshot-relay`, `/mr`)
 
-터미널에 명령을 직접 입력하지 않고 채팅 에이전트(Antigravity, Codex, Claude)에서 실행하려면 저장소의 `skills/moonshot-relay`를 각 에이전트의 스킬 디렉터리(`~/.gemini/config/skills/`, `~/.codex/skills/`, `~/.claude/skills/`)에 배치합니다.
+터미널에 명령을 직접 입력하지 않고 채팅 에이전트(Antigravity, Codex, Claude)에서 실행하려면 `relay install`로 하네스 런타임과 `skills/moonshot-relay`를 각 에이전트 디렉터리(`~/.gemini/config/skills/`, `~/.codex/skills/`, `~/.claude/skills/`)에 배치합니다.
 
 - `/moonshot-relay <작업 지시>` 또는 `description`에 포함된 `/mr` 키워드로 호출합니다.
-- 스킬은 계약 3개 파일(`SOT.md`, `ExecPlan.md`, `verification-contract.yaml`)을 준비해 `relay run` / `relay status` / `relay resume`만 호출하는 얇은 진입점입니다.
+- 스킬은 사용자 요청과 기존 계약을 `relay run` / `relay status` / `relay resume`으로 전달하는 얇은 진입점입니다.
 - 실제 Worktree 격리, 워커 실행, Host 검증, Jev 판단과 중단·재개 상태 관리는 모두 `relay` CLI가 전담합니다.
+
+## 하네스 및 계정루트 동기화 (`relay install`)
+
+다른 PC에서 저장소를 `git pull && npm ci && npm run build` 한 뒤 아래 명령으로 `~/.moonshot-relay` 런타임과 3개 에이전트(Antigravity·Codex·Claude) 설정을 동기화할 수 있습니다. 기존 `relay.sqlite`·`worktrees/` 등 실행 상태 데이터는 보존됩니다.
+
+```powershell
+# 1. 하네스 런타임 + moonshot-relay 스킬만 동기화 (기본값)
+npm run sync:harness
+
+# 2. 하네스 + 스킬 + 3개 에이전트 계정루트 전역 규칙 동기화 (기존 내용 유지 병합: 기본)
+npm run sync:all
+
+# 3. 계정루트 전역 규칙을 정본으로 완전 덮어쓰기
+npm run sync:all:overwrite
+
+# 4. 변경 예정 미리보기 및 전역 relay PATH 래퍼 연결
+npm run relay -- install --scope all --dry-run
+npm run relay -- install --scope all --link-bin
+```
+
+| 옵션 | 기본값 | 동작 |
+| --- | --- | --- |
+| `--scope <harness\|all>` | `harness` | `harness`는 런타임+스킬만 반영, `all`은 `profiles/account-root/` 전역 규칙까지 반영 |
+| `--rules-mode <merge\|overwrite>` | `merge` | `merge`는 기존 사용자 내용을 유지한 채 마커 블록으로 멱등 병합, `overwrite`는 정본으로 교체 |
+| `--runtime <all\|agy\|codex\|claude>` | `all` | 동기화 대상 에이전트 런타임 선택 (쉼표 구분 가능) |
+| `--dry-run` | 꺼짐 | 파일을 수정하지 않고 변경 예정 목록만 출력 |
+| `--link-bin` | 꺼짐 | 전역 npm bin 디렉터리에 `relay` 실행 래퍼 생성/갱신 |
 
 ## 문서와 소스
 
